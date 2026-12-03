@@ -22,6 +22,34 @@ fn oracle_task_install_runtime_matches_pr119_manifest() {
     assert_ne!(NATIVE_ORACLE_CALLBACK_CODE_HASH, NATIVE_ORACLE_POST_FORK_CODE_HASH);
 }
 
+#[test]
+fn oracle_task_install_startup_rejects_stale_receiver_hash() {
+    let mut spec = (*spec()).clone();
+    validate_startup_config(&spec).unwrap();
+    spec.genesis.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["trustedBridge"] =
+        serde_json::json!(format!("{COINBASE:#x}"));
+    validate_config(&spec).unwrap();
+    let error = validate_startup_config(&spec).unwrap_err().to_string();
+    assert!(error.contains("receiverCodeHash mismatch"), "{error}");
+}
+
+#[test]
+fn oracle_task_install_recovery_checks_runtimes_after_activation() {
+    let spec = spec();
+    let mut db = seeded_db();
+    validate_recovered_runtime(&mut db, spec.as_ref(), T - 1).unwrap();
+
+    let error = validate_recovered_runtime(&mut db, spec.as_ref(), T).unwrap_err().to_string();
+    assert!(error.contains(&NATIVE_ORACLE_ADDRESS.to_string()), "{error}");
+
+    install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
+    validate_recovered_runtime(&mut db, spec.as_ref(), T).unwrap();
+
+    db.cache.accounts.remove(&BRIDGE_RECEIVER);
+    let error = validate_recovered_runtime(&mut db, spec.as_ref(), T + 1).unwrap_err().to_string();
+    assert!(error.contains(&BRIDGE_RECEIVER.to_string()), "{error}");
+}
+
 fn install<DB: Database + DatabaseCommit>(
     db: &mut DB,
     spec: &ChainSpec,

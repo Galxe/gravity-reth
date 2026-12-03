@@ -68,6 +68,32 @@ pub fn validate_config<S: EthChainSpec + ?Sized>(spec: &S) -> Result<(), BlockEx
     oracle_task_install_config(spec).map(|_| ()).map_err(BlockExecutionError::msg)
 }
 
+/// Validate the configured Receiver runtime before starting the node.
+pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
+    spec: &S,
+) -> Result<(), BlockExecutionError> {
+    if let Some(config) = oracle_task_install_config(spec).map_err(BlockExecutionError::msg)? {
+        checked_receiver_runtime(&config)?;
+    }
+    Ok(())
+}
+
+/// Check the installed runtimes in the persisted post-state of the recovered block.
+pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
+    db: &mut DB,
+    spec: &S,
+    recovered_timestamp: u64,
+) -> Result<(), BlockExecutionError> {
+    let Some(config) = oracle_task_install_config(spec)
+        .map_err(BlockExecutionError::msg)?
+        .filter(|config| recovered_timestamp >= config.timestamp)
+    else {
+        return Ok(())
+    };
+    check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
+    check_code(db, BRIDGE_RECEIVER, config.receiver_code_hash)
+}
+
 /// Apply the crossing to the current post-block state, committing exactly once.
 ///
 /// Calls use revm's fixed system-call gas budget, no normal transaction validation,
@@ -179,16 +205,27 @@ fn failure(detail: &str) -> BlockExecutionError {
     BlockExecutionError::msg(format!("OracleTaskInstall: {detail}"))
 }
 
+fn checked_receiver_runtime(
+    config: &OracleTaskInstallConfig,
+) -> Result<Bytes, BlockExecutionError> {
+    let runtime = bridge_receiver_runtime(config.source_id, config.trusted_bridge);
+    let derived = keccak256(&runtime);
+    if derived != config.receiver_code_hash {
+        return Err(failure(&format!(
+            "receiverCodeHash mismatch: configured {}, derived {derived} from sourceId and trustedBridge",
+            config.receiver_code_hash,
+        )))
+    }
+    Ok(runtime)
+}
+
 /// Stage only an absent or unused empty-code account. A prefunding transfer must
 /// not prevent activation, and existing account fields/storage must survive.
 fn ensure_receiver<DB: Database>(
     overlay: &mut InstallationOverlay<'_, DB>,
     config: &OracleTaskInstallConfig,
 ) -> Result<bool, BlockExecutionError> {
-    let runtime = bridge_receiver_runtime(config.source_id, config.trusted_bridge);
-    if keccak256(&runtime) != config.receiver_code_hash {
-        return Err(failure("Receiver runtime hash does not match installation inputs"))
-    }
+    let runtime = checked_receiver_runtime(config)?;
     let previous = overlay.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
     if let Some(info) = &previous {
         if info.code_hash == config.receiver_code_hash {
@@ -221,9 +258,12 @@ fn check_code<DB: Database>(
     let info = db
         .basic(address)
         .map_err(BlockExecutionError::other)?
-        .ok_or_else(|| failure("required account is missing"))?;
+        .ok_or_else(|| failure(&format!("required account is missing at {address}")))?;
     if info.code_hash != expected {
-        return Err(failure(&format!("unexpected runtime hash at {address}")))
+        return Err(failure(&format!(
+            "unexpected runtime hash at {address}: expected {expected}, found {}",
+            info.code_hash,
+        )))
     }
     Ok(())
 }
