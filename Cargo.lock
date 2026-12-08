@@ -1054,7 +1054,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 [[package]]
 name = "api-types"
 version = "0.1.0"
-source = "git+https://github.com/Galxe/gravity-aptos?rev=23cf634398724477ae06fbf815bdd0b2555e3c3b#23cf634398724477ae06fbf815bdd0b2555e3c3b"
+source = "git+https://github.com/Galxe/gravity-aptos?rev=f82f1ee9c4ecb8aed929ffed6ef842bbdd815ecb#f82f1ee9c4ecb8aed929ffed6ef842bbdd815ecb"
 dependencies = [
  "anyhow",
  "async-trait",
