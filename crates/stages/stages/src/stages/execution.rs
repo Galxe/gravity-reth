@@ -15,7 +15,7 @@ use reth_provider::{
     LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateWriter,
     StaticFileProviderFactory, StatsReader, StorageLocation, TransactionVariant,
 };
-use reth_revm::database::StateProviderDatabase;
+use reth_revm::{database::StateProviderDatabase, db::BundleState};
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
     ExecutionCheckpoint, ExecutionStageThresholds, Stage, StageCheckpoint, StageError, StageId,
@@ -167,8 +167,8 @@ where
     ) -> Result<bool, StageError> {
         // We can only prune changesets if we're not executing MerkleStage from scratch (by
         // threshold or first-sync)
-        Ok(max_block - start_block > self.external_clean_threshold ||
-            provider.count_entries::<tables::AccountsTrieV2>()?.is_zero())
+        Ok(max_block - start_block > self.external_clean_threshold
+            || provider.count_entries::<tables::AccountsTrieV2>()?.is_zero())
     }
 
     /// Performs consistency check on static files.
@@ -191,7 +191,7 @@ where
         // If there's any receipts pruning configured, receipts are written directly to database and
         // inconsistencies are expected.
         if provider.prune_modes_ref().has_receipts_pruning() {
-            return Ok(())
+            return Ok(());
         }
 
         // Get next expected receipt number
@@ -232,7 +232,7 @@ where
                     if next_receipt_num_after_unwind > next_static_file_receipt_num {
                         // This means we need a deeper unwind.
                     } else {
-                        return Ok(())
+                        return Ok(());
                     }
                 }
 
@@ -241,7 +241,7 @@ where
                     &static_file_provider,
                     provider,
                     StaticFileSegment::Receipts,
-                )?)
+                )?);
             }
         }
 
@@ -280,7 +280,7 @@ where
     /// Execute the stage
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         if input.target_reached() {
-            return Ok(ExecOutput::done(input.checkpoint()))
+            return Ok(ExecOutput::done(input.checkpoint()));
         }
 
         let start_block = input.next_block();
@@ -324,6 +324,7 @@ where
 
         let mut blocks = Vec::new();
         let mut results = Vec::new();
+        let mut bundle = BundleState::default();
         for block_number in start_block..=max_block {
             // Fetch the block
             let fetch_block_start = Instant::now();
@@ -359,9 +360,12 @@ where
                 return Err(StageError::Block {
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Validation(err),
-                })
+                });
             }
             results.push(result);
+            // The provider indexes each revert by its offset from the batch's first block.
+            // Finalize the transitions for this block before the next mutates the executor state.
+            bundle.extend(executor.take_bundle());
 
             execution_duration += execute_start.elapsed();
 
@@ -392,17 +396,17 @@ where
             // Check if we should commit now
             if self.thresholds.is_end_of_batch(
                 block_number - start_block,
-                executor.size_hint() as u64,
+                bundle.size_hint() as u64,
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
-                break
+                break;
             }
         }
 
         // prepare execution output for writing
         let time = Instant::now();
-        let mut state = ExecutionOutcome::from_blocks(start_block, executor.take_bundle(), results);
+        let mut state = ExecutionOutcome::from_blocks(start_block, bundle, results);
         let write_preparation_duration = time.elapsed();
 
         // log the gas per second for the range we just executed
@@ -427,7 +431,7 @@ where
                 // means that we didn't send the notification to ExExes
                 return Err(StageError::PostExecuteCommit(
                     "Previous post execute commit input wasn't processed",
-                ))
+                ));
             }
         }
 
@@ -441,15 +445,15 @@ where
                 let Some(reverts) =
                     state.bundle.reverts.get_mut((block_number - start_block) as usize)
                 else {
-                    break
+                    break;
                 };
 
                 // If both account history and storage history pruning is configured, clear reverts
                 // for this block.
                 if prune_modes
                     .account_history
-                    .is_some_and(|m| m.should_prune(block_number, max_block)) &&
-                    prune_modes
+                    .is_some_and(|m| m.should_prune(block_number, max_block))
+                    && prune_modes
                         .storage_history
                         .is_some_and(|m| m.should_prune(block_number, max_block))
                 {
@@ -503,7 +507,7 @@ where
         if range.is_empty() {
             return Ok(UnwindOutput {
                 checkpoint: input.checkpoint.with_block_number(input.unwind_to),
-            })
+            });
         }
 
         self.ensure_consistency(provider, input.checkpoint.block_number, Some(unwind_to))?;
@@ -628,8 +632,8 @@ where
                 block_range: CheckpointBlockRange { from: start_block, to: max_block },
                 progress: EntitiesCheckpoint {
                     processed,
-                    total: processed +
-                        calculate_gas_used_from_headers(provider, start_block..=max_block)?,
+                    total: processed
+                        + calculate_gas_used_from_headers(provider, start_block..=max_block)?,
                 },
             }
         }
@@ -872,6 +876,61 @@ mod tests {
         assert_eq!(
             state.storage(native, callback_slot).unwrap(),
             Some(U256::from_be_slice(receiver.as_slice()))
+        );
+        drop(provider);
+
+        let provider = factory.provider_rw().unwrap();
+        let unwound = stage
+            .unwind(
+                &*provider,
+                UnwindInput { checkpoint: output.checkpoint, unwind_to: 1, bad_block: None },
+            )
+            .unwrap();
+        assert_eq!(unwound.checkpoint.block_number, 1);
+        provider.commit().unwrap();
+
+        let provider = factory.provider().unwrap();
+        let state = LatestStateProviderRef::new(&provider);
+        assert!(state.basic_account(&receiver).unwrap().is_none());
+        assert_eq!(
+            state.basic_account(&native).unwrap().unwrap().bytecode_hash,
+            Some(keccak256(codes[0].1))
+        );
+        assert_eq!(
+            state.basic_account(&tasks).unwrap().unwrap().bytecode_hash,
+            Some(keccak256(codes[1].1))
+        );
+        assert_eq!(state.storage(native, callback_slot).unwrap().unwrap_or_default(), U256::ZERO);
+        for offset in [0u64, 1] {
+            let slot = B256::from((task_base + U256::from(offset)).to_be_bytes::<32>());
+            assert_eq!(state.storage(tasks, slot).unwrap().unwrap_or_default(), U256::ZERO);
+        }
+        drop(provider);
+
+        let provider = factory.provider_rw().unwrap();
+        let replayed = stage
+            .execute(
+                &*provider,
+                ExecInput { target: Some(3), checkpoint: Some(unwound.checkpoint) },
+            )
+            .unwrap();
+        assert_eq!(replayed.checkpoint.block_number, 3);
+        provider.commit().unwrap();
+        let provider = factory.provider().unwrap();
+        let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&receiver).unwrap().unwrap().bytecode_hash,
+            Some(receiver_hash)
+        );
+        assert_eq!(
+            state.storage(native, callback_slot).unwrap(),
+            Some(U256::from_be_slice(receiver.as_slice()))
+        );
+        assert_eq!(
+            state
+                .storage(tasks, B256::from((task_base + U256::from(1)).to_be_bytes::<32>()))
+                .unwrap(),
+            Some(U256::from(103))
         );
     }
 

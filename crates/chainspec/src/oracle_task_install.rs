@@ -29,12 +29,12 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<Option<OracleTaskInstallConfig>, String> {
     if spec.chain().id() != LONGEVITY_TESTNET_CHAIN_ID {
-        return Ok(None)
+        return Ok(None);
     }
     let fields = &spec.genesis().config.extra_fields;
     let (time, config) = (fields.get("oracleTaskInstallTime"), fields.get("oracleTaskInstall"));
     if time.is_none() && config.is_none() {
-        return Ok(None)
+        return Ok(None);
     }
     let error = |detail: &str| format!("OracleTaskInstall: {detail}");
     let timestamp = time
@@ -46,7 +46,7 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
     const KEYS: [&str; 5] =
         ["sourceId", "taskName", "taskConfig", "receiverCodeHash", "trustedBridge"];
     if object.len() != KEYS.len() || object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err(error("oracleTaskInstall requires exactly sourceId, taskName, taskConfig, receiverCodeHash, trustedBridge"))
+        return Err(error("oracleTaskInstall requires exactly sourceId, taskName, taskConfig, receiverCodeHash, trustedBridge"));
     }
     let hex = |key: &str| -> Result<&str, String> {
         object
@@ -56,6 +56,9 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
             .ok_or_else(|| error(&format!("{key} must be a nonempty 0x-prefixed hex string")))
     };
     let source_id = hex("sourceId")?.parse::<U256>().map_err(|_| error("invalid sourceId"))?;
+    if source_id > U256::from(u64::MAX) {
+        return Err(error("sourceId must fit in u64"));
+    }
     let task_name = hex("taskName")?.parse::<B256>().map_err(|_| error("invalid taskName"))?;
     let task_config =
         hex("taskConfig")?.parse::<Bytes>().map_err(|_| error("invalid taskConfig"))?;
@@ -63,22 +66,22 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
         hex("receiverCodeHash")?.parse::<B256>().map_err(|_| error("invalid receiverCodeHash"))?;
     let trusted_bridge =
         hex("trustedBridge")?.parse::<Address>().map_err(|_| error("invalid trustedBridge"))?;
-    if source_id.is_zero() ||
-        task_name.is_zero() ||
-        receiver_code_hash.is_zero() ||
-        trusted_bridge.is_zero()
+    if source_id.is_zero()
+        || task_name.is_zero()
+        || receiver_code_hash.is_zero()
+        || trusted_bridge.is_zero()
     {
-        return Err(error("sourceId, taskName, receiverCodeHash, trustedBridge must be nonzero"))
+        return Err(error("sourceId, taskName, receiverCodeHash, trustedBridge must be nonzero"));
     }
     if task_config.is_empty() || task_config.len() > 4096 {
-        return Err(error("taskConfig length must be between 1 and 4096 bytes"))
+        return Err(error("taskConfig length must be between 1 and 4096 bytes"));
     }
     let gamma = fields
         .get("gammaTime")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| error("gammaTime must be configured"))?;
     if timestamp <= spec.genesis().timestamp || gamma >= timestamp {
-        return Err(error("installation must follow genesis and gammaTime"))
+        return Err(error("installation must follow genesis and gammaTime"));
     }
     Ok(Some(OracleTaskInstallConfig {
         timestamp,
@@ -143,6 +146,22 @@ mod tests {
         disabled.config.extra_fields.remove("oracleTaskInstall");
         disabled.config.extra_fields.remove("oracleTaskInstallTime");
         assert!(oracle_task_install_config(&ChainSpec::from(disabled)).unwrap().is_none());
+    }
+
+    #[test]
+    fn oracle_task_install_source_id_u64_boundary() {
+        let config_with_id = |source_id: U256| {
+            let mut input = genesis();
+            input.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["sourceId"] =
+                json!(format!("{source_id:#x}"));
+            oracle_task_install_config(&ChainSpec::from(input))
+        };
+
+        let largest = U256::from(u64::MAX);
+        assert_eq!(config_with_id(largest).unwrap().unwrap().source_id, largest);
+        assert!(config_with_id(largest + U256::from(1))
+            .unwrap_err()
+            .contains("sourceId must fit in u64"));
     }
 
     #[test]
