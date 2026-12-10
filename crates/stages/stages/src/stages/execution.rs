@@ -167,8 +167,8 @@ where
     ) -> Result<bool, StageError> {
         // We can only prune changesets if we're not executing MerkleStage from scratch (by
         // threshold or first-sync)
-        Ok(max_block - start_block > self.external_clean_threshold
-            || provider.count_entries::<tables::AccountsTrieV2>()?.is_zero())
+        Ok(max_block - start_block > self.external_clean_threshold ||
+            provider.count_entries::<tables::AccountsTrieV2>()?.is_zero())
     }
 
     /// Performs consistency check on static files.
@@ -452,8 +452,8 @@ where
                 // for this block.
                 if prune_modes
                     .account_history
-                    .is_some_and(|m| m.should_prune(block_number, max_block))
-                    && prune_modes
+                    .is_some_and(|m| m.should_prune(block_number, max_block)) &&
+                    prune_modes
                         .storage_history
                         .is_some_and(|m| m.should_prune(block_number, max_block))
                 {
@@ -632,8 +632,8 @@ where
                 block_range: CheckpointBlockRange { from: start_block, to: max_block },
                 progress: EntitiesCheckpoint {
                     processed,
-                    total: processed
-                        + calculate_gas_used_from_headers(provider, start_block..=max_block)?,
+                    total: processed +
+                        calculate_gas_used_from_headers(provider, start_block..=max_block)?,
                 },
             }
         }
@@ -888,6 +888,7 @@ mod tests {
             .unwrap();
         assert_eq!(unwound.checkpoint.block_number, 1);
         provider.commit().unwrap();
+        factory.static_file_provider().commit().unwrap();
 
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);

@@ -66,10 +66,10 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
         hex("receiverCodeHash")?.parse::<B256>().map_err(|_| error("invalid receiverCodeHash"))?;
     let trusted_bridge =
         hex("trustedBridge")?.parse::<Address>().map_err(|_| error("invalid trustedBridge"))?;
-    if source_id.is_zero()
-        || task_name.is_zero()
-        || receiver_code_hash.is_zero()
-        || trusted_bridge.is_zero()
+    if source_id.is_zero() ||
+        task_name.is_zero() ||
+        receiver_code_hash.is_zero() ||
+        trusted_bridge.is_zero()
     {
         return Err(error("sourceId, taskName, receiverCodeHash, trustedBridge must be nonzero"));
     }
