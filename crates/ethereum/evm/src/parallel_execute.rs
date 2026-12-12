@@ -1,7 +1,7 @@
 //! Parallel EVM executor using Grevm
 
 use crate::RethReceiptBuilder;
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip4895::Withdrawal, eip7685::Requests};
 use alloy_evm::{
@@ -28,7 +28,7 @@ use reth_evm::{
     ConfigureEvm, Evm, ParallelDatabase,
 };
 use reth_execution_types::BlockExecutionResult;
-use reth_primitives_traits::{BlockBody, NodePrimitives, RecoveredBlock, SignedTransaction};
+use reth_primitives_traits::{BlockBody, RecoveredBlock, SignedTransaction};
 use revm::{
     context::{
         result::{ExecutionResult, HaltReason},
@@ -62,8 +62,8 @@ pub struct GrevmExecutor<DB, EvmConfig, ChainSpec> {
     custom_precompiles: Option<Arc<Vec<(Address, DynParallelPrecompile)>>>,
     /// Block-scoped grevm execution policy.
     grevm_config: GrevmConfig,
-    /// Actual parent context for the current block's one-shot post migration.
-    parent_timestamp: Option<u64>,
+    /// Genesis is immutable. Parse once, retaining any error until before the first mutation.
+    installation: Result<Option<reth_chainspec::OracleTaskInstallConfig>, String>,
 }
 
 impl<DB, EvmConfig, ChainSpec> GrevmExecutor<DB, EvmConfig, ChainSpec>
@@ -99,13 +99,76 @@ where
         let report_db_metrics = get_gravity_config().report_db_metrics;
         Self {
             state: Some(ParallelState::new(db, true, report_db_metrics)),
+            installation: reth_chainspec::oracle_task_install_config(chain_spec.as_ref()),
             chain_spec,
             evm_config: evm_config.clone(),
             system_caller,
             custom_precompiles: None,
             grevm_config,
-            parent_timestamp: None,
         }
+    }
+
+    /// The live pipe executes system transactions before calling `execute_one`.
+    pub fn validate_installation_config(&self) -> Result<(), BlockExecutionError> {
+        self.installation.as_ref().map(|_| ()).map_err(|err| BlockExecutionError::msg(err.clone()))
+    }
+
+    /// An epoch block exits before ordinary post-execution changes.
+    pub fn apply_oracle_task_install(
+        &mut self,
+        env: EvmEnv,
+        parent_timestamp: u64,
+        block_number: u64,
+    ) -> Result<(), BlockExecutionError> {
+        self.apply_post_block(env, Some(parent_timestamp), block_number, "grevm-epoch", false)
+    }
+
+    fn apply_post_block(
+        &mut self,
+        env: EvmEnv,
+        parent: Option<u64>,
+        number: u64,
+        path: &'static str,
+        run_gamma: bool,
+    ) -> Result<(), BlockExecutionError> {
+        let installation =
+            self.installation.as_ref().map_err(|err| BlockExecutionError::msg(err.clone()))?;
+        crate::hardfork::oracle_task_install::apply_post_block(
+            self.state.as_mut().unwrap(),
+            installation.as_ref(),
+            env,
+            parent,
+            number,
+            path,
+            run_gamma,
+        )
+    }
+
+    fn execute_block(
+        &mut self,
+        block: &RecoveredBlock<Block>,
+        parent_timestamp: Option<u64>,
+    ) -> Result<BlockExecutionResult<Receipt>, BlockExecutionError> {
+        let installation =
+            self.installation.as_ref().map_err(|err| BlockExecutionError::msg(err.clone()))?;
+        // Reject missing context before any block mutation, including system EIP calls.
+        if parent_timestamp.is_none() &&
+            installation.as_ref().is_some_and(|config| block.timestamp() >= config.timestamp)
+        {
+            return Err(BlockExecutionError::msg("OracleTaskInstall: missing parent timestamp"))
+        }
+        self.apply_pre_execution_changes(block)?;
+        let ExecuteOutput { receipts, gas_used } = if block.transaction_count() == 0 {
+            ExecuteOutput { receipts: Vec::new(), gas_used: 0 }
+        } else {
+            self.execute_transactions(block)?
+        };
+        let requests = self.apply_post_execution_changes(block, &receipts, parent_timestamp)?;
+        // `blob_gas_used` was added to `BlockExecutionResult` in reth v2.3.0 to track
+        // per-block blob gas separately from execution gas. The Grevm parallel path does
+        // not track blob gas separately (the sum is derived from receipts by the caller),
+        // so we report 0 here and mirror upstream's `EthBlockExecutor::finish` shape.
+        Ok(BlockExecutionResult { receipts, gas_used, requests, blob_gas_used: 0 })
     }
 
     fn apply_pre_execution_changes(
@@ -221,6 +284,7 @@ where
         &mut self,
         block: &RecoveredBlock<Block>,
         receipts: &[Receipt],
+        parent_timestamp: Option<u64>,
     ) -> Result<Requests, BlockExecutionError> {
         let requests = if self.chain_spec.is_prague_active_at_timestamp(block.timestamp) {
             // Collect all EIP-6110 deposits
@@ -275,35 +339,12 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        // Gravity hardforks are end-of-block state transitions. The first block
-        // at or after gammaTime executes against the old runtime and commits the
-        // new runtime in its post-state, so upgraded contracts are visible in
-        // the following block. The migration itself is codehash-idempotent, which
-        // keeps canonical, history, and sequential execution aligned even when a
-        // replay batch starts after the exact activation timestamp.
-        if self
+        let env = self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
+        let gamma_active = self
             .chain_spec
             .gravity_hardforks()
-            .is_fork_active_at_timestamp(GravityHardfork::Gamma, block.timestamp())
-        {
-            let chain_spec = self.chain_spec.clone();
-            crate::hardfork::gamma::apply_state_changes_for_block(
-                self,
-                chain_spec.as_ref(),
-                block.number(),
-                block.timestamp(),
-            )?;
-        }
-
-        let env = self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
-        crate::hardfork::oracle_task_install::apply_state_changes_for_block(
-            self.state.as_mut().unwrap(),
-            self.chain_spec.as_ref(),
-            env,
-            self.parent_timestamp,
-            block.number(),
-            "grevm",
-        )?;
+            .is_fork_active_at_timestamp(GravityHardfork::Gamma, block.timestamp());
+        self.apply_post_block(env, parent_timestamp, block.number(), "grevm", gamma_active)?;
 
         // Note: `SystemCaller::try_on_state_with` (source-aware `OnStateHook` notification)
         // was removed from alloy-evm in 0.36 together with `StateChangeSource` /
@@ -327,62 +368,19 @@ where
     type Error = BlockExecutionError;
     type Primitives = EvmConfig::Primitives;
 
-    fn validate_installation_config(&self) -> Result<(), Self::Error> {
-        crate::hardfork::oracle_task_install::validate_config(self.chain_spec.as_ref())
-    }
-
     fn execute_one_with_parent_timestamp(
         &mut self,
         block: &RecoveredBlock<Block>,
         parent_timestamp: u64,
     ) -> Result<BlockExecutionResult<Receipt>, Self::Error> {
-        self.parent_timestamp = Some(parent_timestamp);
-        let result = self.execute_one(block);
-        self.parent_timestamp = None;
-        result
-    }
-
-    fn apply_oracle_task_install(
-        &mut self,
-        env: EvmEnv,
-        parent_timestamp: u64,
-        block_number: u64,
-    ) -> Result<(), Self::Error> {
-        crate::hardfork::oracle_task_install::apply_state_changes_for_block(
-            self.state.as_mut().unwrap(),
-            self.chain_spec.as_ref(),
-            env,
-            Some(parent_timestamp),
-            block_number,
-            "grevm-epoch",
-        )
+        self.execute_block(block, Some(parent_timestamp))
     }
 
     fn execute_one(
         &mut self,
-        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
-    ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
-    {
-        let installation = reth_chainspec::oracle_task_install_config(self.chain_spec.as_ref())
-            .map_err(BlockExecutionError::msg)?;
-        // Reject missing context before any block mutation, including system EIP calls.
-        if self.parent_timestamp.is_none() &&
-            installation.is_some_and(|config| block.timestamp() >= config.timestamp)
-        {
-            return Err(BlockExecutionError::msg("OracleTaskInstall: missing parent timestamp"))
-        }
-        self.apply_pre_execution_changes(block)?;
-        let ExecuteOutput { receipts, gas_used } = if block.transaction_count() == 0 {
-            ExecuteOutput { receipts: Vec::new(), gas_used: 0 }
-        } else {
-            self.execute_transactions(block)?
-        };
-        let requests = self.apply_post_execution_changes(block, &receipts)?;
-        // `blob_gas_used` was added to `BlockExecutionResult` in reth v2.3.0 to track
-        // per-block blob gas separately from execution gas. The Grevm parallel path does
-        // not track blob gas separately (the sum is derived from receipts by the caller),
-        // so we report 0 here and mirror upstream's `EthBlockExecutor::finish` shape.
-        Ok(BlockExecutionResult { receipts, gas_used, requests, blob_gas_used: 0 })
+        block: &RecoveredBlock<Block>,
+    ) -> Result<BlockExecutionResult<Receipt>, Self::Error> {
+        self.execute_block(block, None)
     }
 
     fn take_bundle(&mut self) -> BundleState {

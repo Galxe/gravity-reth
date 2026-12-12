@@ -29,11 +29,6 @@ pub trait ParallelExecutor {
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>;
 
-    /// Validate configured irregular migrations before any block transaction runs.
-    fn validate_installation_config(&self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
     /// Execute with the actual parent's consensus timestamp.
     /// Generic non-Gravity executors do not require this additional context.
     fn execute_one_with_parent_timestamp(
@@ -54,16 +49,6 @@ pub trait ParallelExecutor {
     {
         let result = self.execute_one_with_parent_timestamp(block, parent_timestamp)?;
         Ok(BlockExecutionOutput { state: self.take_bundle(), result })
-    }
-
-    /// Apply the new installation on an epoch block that skips normal post steps.
-    fn apply_oracle_task_install(
-        &mut self,
-        _evm_env: EvmEnv,
-        _parent_timestamp: u64,
-        _block_number: u64,
-    ) -> Result<(), Self::Error> {
-        Ok(())
     }
 
     /// Takes the `BundleState` changeset from the State, replacing it with an empty one.

@@ -13,7 +13,7 @@
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
 use alloy_primitives::{address, b256, Address, Bytes, B256};
-use reth_chainspec::{oracle_task_install_config, EthChainSpec};
+use reth_chainspec::OracleTaskInstallConfig;
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -82,36 +82,21 @@ pub(crate) fn apply_state_changes<Executor>(
 where
     Executor: HardforkState + ?Sized,
 {
-    apply_state_changes_inner(executor, block_number, block_timestamp, false)
+    apply_state_changes_for_block(executor, None, block_number, block_timestamp)
 }
 
 /// Recognize the exact successor runtime only in the activated installer scope.
 /// The historical Gamma code pair and all other hash checks remain mandatory.
-pub(crate) fn apply_state_changes_for_block<Executor, S>(
+pub(crate) fn apply_state_changes_for_block<Executor>(
     executor: &mut Executor,
-    spec: &S,
+    installation: Option<&OracleTaskInstallConfig>,
     block_number: u64,
     block_timestamp: u64,
 ) -> Result<(), BlockExecutionError>
 where
     Executor: HardforkState + ?Sized,
-    S: EthChainSpec + ?Sized,
 {
-    let successor_active = oracle_task_install_config(spec)
-        .map_err(BlockExecutionError::msg)?
-        .is_some_and(|config| block_timestamp >= config.timestamp);
-    apply_state_changes_inner(executor, block_number, block_timestamp, successor_active)
-}
-
-fn apply_state_changes_inner<Executor>(
-    executor: &mut Executor,
-    block_number: u64,
-    block_timestamp: u64,
-    successor_active: bool,
-) -> Result<(), BlockExecutionError>
-where
-    Executor: HardforkState + ?Sized,
-{
+    let successor_active = installation.is_some_and(|config| block_timestamp >= config.timestamp);
     let mut previous_accounts = Vec::with_capacity(UPGRADES.len());
     let mut pre_fork_count = 0;
     let mut post_fork_count = 0;
