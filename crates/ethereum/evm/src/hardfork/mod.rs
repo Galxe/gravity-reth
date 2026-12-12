@@ -6,7 +6,7 @@
 
 pub mod alpha;
 pub mod common;
+pub mod delta;
 pub mod eip_2935;
 pub(crate) mod gamma;
-pub mod oracle_task_install;
 pub mod testnet_owner_fix;

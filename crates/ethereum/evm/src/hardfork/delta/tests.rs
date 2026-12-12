@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    hardfork::gamma::NATIVE_ORACLE_POST_FORK_CODE_HASH, parallel_execute::GrevmExecutor,
-    EthEvmConfig,
-};
+use crate::{parallel_execute::GrevmExecutor, EthEvmConfig};
 use alloy_genesis::Genesis;
 use reth_chainspec::{Chain, ChainSpec, ChainSpecBuilder, LONGEVITY_TESTNET_CHAIN_ID, MAINNET};
 use reth_evm::parallel_execute::ParallelExecutor;
@@ -38,7 +35,7 @@ fn oracle_task_install_startup_rejects_stale_receiver_hash() {
     validate_startup_config(&spec).unwrap();
     spec.genesis.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["trustedBridge"] =
         serde_json::json!(format!("{COINBASE:#x}"));
-    oracle_task_install_config(&spec).unwrap();
+    delta_config(&spec).unwrap();
     let error = validate_startup_config(&spec).unwrap_err().to_string();
     assert!(error.contains("receiverCodeHash mismatch"), "{error}");
 }
@@ -67,8 +64,13 @@ fn install<DB: alloy_evm::Database + DatabaseCommit>(
     parent: Option<u64>,
     number: u64,
 ) -> Result<(), BlockExecutionError> {
-    let config = oracle_task_install_config(spec).map_err(BlockExecutionError::msg)?;
-    apply_post_block(db, config.as_ref(), env, parent, number, "unit-test", false)
+    let config = delta_config(spec).map_err(BlockExecutionError::msg)?;
+    let timestamp = env.block_env.timestamp.saturating_to();
+    if let Some(delta) = prepare_post_block(db, config.as_ref(), parent, number, timestamp, false)?
+    {
+        install_at_crossing(db, delta, env, number, "unit-test")?;
+    }
+    Ok(())
 }
 
 fn receiver_code() -> Bytes {
@@ -158,9 +160,8 @@ pub(crate) fn pre_gamma_db() -> DB {
 }
 
 #[test]
-fn oracle_task_install_same_block_gamma_rolls_back_on_receiver_conflict() {
+fn oracle_task_install_rejects_same_block_gamma_before_any_writes() {
     let mut db = pre_gamma_db();
-    insert_code(&mut db, BRIDGE_RECEIVER, Bytes::from_static(&[0]));
     let native = db.basic(NATIVE_ORACLE_ADDRESS).unwrap();
     let tasks = db.basic(ORACLE_TASK_CONFIG_ADDRESS).unwrap();
     assert!(install(&mut db, spec().as_ref(), env(T), Some(9), 73).is_err());
@@ -170,7 +171,7 @@ fn oracle_task_install_same_block_gamma_rolls_back_on_receiver_conflict() {
 
 fn snapshot(db: &mut DB) -> Configuration {
     let spec = spec();
-    let config = oracle_task_install_config(spec.as_ref()).unwrap().unwrap();
+    let config = delta_config(spec.as_ref()).unwrap().unwrap();
     configuration(
         &mut InstallationOverlay { base: db, changes: EvmState::default() },
         &env(T),
@@ -185,7 +186,7 @@ pub(crate) fn assert_installed(db: &mut DB, timestamp: u64) {
         db.basic(NATIVE_ORACLE_ADDRESS).unwrap().unwrap().code_hash,
         NATIVE_ORACLE_CALLBACK_CODE_HASH
     );
-    let config = oracle_task_install_config(spec().as_ref()).unwrap().unwrap();
+    let config = delta_config(spec().as_ref()).unwrap().unwrap();
     let state = snapshot(db);
     assert!(state.matches(&config, timestamp));
     assert_eq!(state.updated_at, timestamp);
@@ -217,7 +218,7 @@ fn oracle_task_install_receiver_immutables_and_prefunded_account_are_preserved()
     assert_eq!(receiver.account_id, original.account_id);
     assert_eq!(receiver.nonce, 1);
     assert_eq!(db.storage(BRIDGE_RECEIVER, U256::from(8)).unwrap(), U256::from(99));
-    let config = oracle_task_install_config(spec.as_ref()).unwrap().unwrap();
+    let config = delta_config(spec.as_ref()).unwrap().unwrap();
     let mut overlay = InstallationOverlay { base: &mut db, changes: EvmState::default() };
     assert_eq!(
         query(&mut overlay, &env(T), BRIDGE_RECEIVER, trustedBridgeCall {}).unwrap(),
@@ -230,21 +231,13 @@ fn oracle_task_install_receiver_immutables_and_prefunded_account_are_preserved()
 }
 
 #[test]
-fn oracle_task_install_matching_receiver_is_unchanged() {
-    let spec = spec();
+fn oracle_task_install_rejects_a_predeployed_receiver() {
     let mut db = seeded_db();
     insert_code(&mut db, BRIDGE_RECEIVER, receiver_code());
-    let mut receiver = db.basic(BRIDGE_RECEIVER).unwrap().unwrap();
-    receiver.balance = U256::from(765);
-    receiver.nonce = 9;
-    receiver.account_id = AccountId::new(27);
-    db.insert_account_info(BRIDGE_RECEIVER, receiver.clone());
-    db.insert_account_storage(BRIDGE_RECEIVER, U256::from(8), U256::from(99)).unwrap();
-    install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
-    assert_eq!(db.basic(BRIDGE_RECEIVER).unwrap().unwrap(), receiver);
-    assert_eq!(db.storage(BRIDGE_RECEIVER, U256::from(8)).unwrap(), U256::from(99));
-    install(&mut db, spec.as_ref(), env(T + 1), Some(T - 1), 73).unwrap();
-    assert_eq!(db.basic(BRIDGE_RECEIVER).unwrap().unwrap(), receiver);
+    let receiver = db.basic(BRIDGE_RECEIVER).unwrap();
+    assert!(install(&mut db, spec().as_ref(), env(T), Some(T - 1), 73).is_err());
+    assert_eq!(db.basic(BRIDGE_RECEIVER).unwrap(), receiver);
+    assert!(snapshot(&mut db).is_empty());
 }
 
 #[test]
@@ -326,7 +319,7 @@ fn oracle_task_install_actual_setters_discovery_and_caller_preservation() {
     let changes = overlay.changes;
     db.commit(changes);
     install(&mut db, spec.as_ref(), env(T + 3), Some(T - 2), 73).unwrap();
-    let config = oracle_task_install_config(spec.as_ref()).unwrap().unwrap();
+    let config = delta_config(spec.as_ref()).unwrap().unwrap();
     let installed = snapshot(&mut db);
     assert!(installed.matches(&config, T + 3));
     assert_eq!(installed.updated_at, T + 3);
@@ -377,9 +370,6 @@ fn oracle_task_install_actual_setters_discovery_and_caller_preservation() {
         .unwrap(),
         GOVERNANCE
     );
-    // Exact matching governance state is not rewritten at the crossing.
-    install(&mut db, spec.as_ref(), env(T + 8), Some(T - 1), 74).unwrap();
-    assert_eq!(snapshot(&mut db).updated_at, T + 3);
     // H+1 does not overwrite a subsequent governance edit.
     let mut overlay = InstallationOverlay { base: &mut db, changes: EvmState::default() };
     mutate(
@@ -394,10 +384,21 @@ fn oracle_task_install_actual_setters_discovery_and_caller_preservation() {
         },
     )
     .unwrap();
+    mutate(
+        &mut overlay,
+        &env(T + 9),
+        NATIVE_ORACLE_ADDRESS,
+        setDefaultCallbackCall { sourceType: 0, callback: GOVERNANCE },
+    )
+    .unwrap();
     let changes = overlay.changes;
     db.commit(changes);
     install(&mut db, spec.as_ref(), env(T + 10), Some(T + 9), 75).unwrap();
-    assert_eq!(snapshot(&mut db).config.as_ref(), b"edited");
+    validate_recovered_runtime(&mut db, spec.as_ref(), T + 10).unwrap();
+    let edited = snapshot(&mut db);
+    assert_eq!(edited.config.as_ref(), b"edited");
+    assert_eq!(edited.default_callback, GOVERNANCE);
+    assert_eq!(edited.updated_at, T + 9);
 }
 
 #[test]
@@ -412,7 +413,7 @@ fn oracle_task_install_crossing_and_missing_context_fail_before_commit() {
     assert!(snapshot(&mut db).is_empty());
     assert!(install(&mut db, spec.as_ref(), env(T), None, 73).is_err());
     assert!(snapshot(&mut db).is_empty());
-    install(&mut db, spec.as_ref(), env(T), Some(T), 73).unwrap();
+    assert!(install(&mut db, spec.as_ref(), env(T), Some(T), 73).is_err());
     assert!(snapshot(&mut db).is_empty());
     install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
     assert_eq!(snapshot(&mut db).updated_at, T);
@@ -420,23 +421,17 @@ fn oracle_task_install_crossing_and_missing_context_fail_before_commit() {
 }
 
 #[test]
-fn oracle_task_install_matching_old_configuration_upgrades_without_rewriting_timestamp() {
-    let spec = spec();
+fn oracle_task_install_missed_crossing_cannot_install_on_a_later_block() {
     let mut db = seeded_db();
-    install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
-    // Characterize a governance-installed matching configuration on Gamma code.
-    insert_code(
-        &mut db,
-        NATIVE_ORACLE_ADDRESS,
-        Bytes::from_static(include_bytes!("../bytecodes/gamma/NativeOracle.bin")),
-    );
-    install(&mut db, spec.as_ref(), env(T + 3), Some(T - 1), 73).unwrap();
-    assert_eq!(snapshot(&mut db).updated_at, T);
-    assert_installed(&mut db, T);
-    let before = db.basic(NATIVE_ORACLE_ADDRESS).unwrap();
-    install(&mut db, spec.as_ref(), env(T + 4), Some(T - 1), 73).unwrap();
-    assert_eq!(db.basic(NATIVE_ORACLE_ADDRESS).unwrap(), before);
-    assert_eq!(snapshot(&mut db).updated_at, T);
+    let spec = spec();
+    assert!(install(&mut db, spec.as_ref(), env(T + 5), Some(T + 1), 74).is_err());
+    assert!(snapshot(&mut db).is_empty());
+    assert!(db.basic(BRIDGE_RECEIVER).unwrap().is_none());
+    // The same timestamp is valid when the parent is pre-Delta, including a jump over T.
+    install(&mut db, spec.as_ref(), env(T + 5), Some(T - 1), 73).unwrap();
+    assert_installed(&mut db, T + 5);
+    install(&mut db, spec.as_ref(), env(T + 5), Some(T + 5), 74).unwrap();
+    assert_installed(&mut db, T + 5);
 }
 
 #[test]
@@ -484,62 +479,29 @@ fn oracle_task_install_overlay_resolves_uncommitted_runtime_by_hash() {
 }
 
 #[test]
-fn oracle_task_install_gamma_successor_is_scoped_and_preserves_h_plus_one_code() {
-    use crate::hardfork::{common::DbHardforkState, gamma};
-    let spec = spec();
+fn oracle_task_install_rejects_incomplete_or_early_successor() {
     let mut db = seeded_db();
-    gamma::apply_state_changes_for_block(
-        &mut DbHardforkState(&mut db),
-        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
-        72,
-        T - 1,
-    )
-    .unwrap();
-    install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
-    let upgraded = db.basic(NATIVE_ORACLE_ADDRESS).unwrap();
-    gamma::apply_state_changes_for_block(
-        &mut DbHardforkState(&mut db),
-        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
-        74,
-        T + 1,
-    )
-    .unwrap();
-    assert_eq!(db.basic(NATIVE_ORACLE_ADDRESS).unwrap(), upgraded);
-    let mut disabled = (*spec).clone();
-    disabled.genesis.config.extra_fields.remove("oracleTaskInstall");
-    disabled.genesis.config.extra_fields.remove("oracleTaskInstallTime");
-    let mut other_chain = (*spec).clone();
-    other_chain.chain = Chain::from(1625);
-    for (scope, timestamp) in [(spec.as_ref(), T - 1), (&disabled, T + 1), (&other_chain, T + 1)] {
-        assert!(gamma::apply_state_changes_for_block(
-            &mut DbHardforkState(&mut db),
-            oracle_task_install_config(scope).unwrap().as_ref(),
-            74,
-            timestamp
-        )
-        .is_err());
-        assert_eq!(db.basic(NATIVE_ORACLE_ADDRESS).unwrap(), upgraded);
+    let spec = spec();
+    let config = delta_config(spec.as_ref()).unwrap().unwrap();
+    insert_code(&mut db, NATIVE_ORACLE_ADDRESS, Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME));
+    assert!(install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).is_err());
+    assert!(snapshot(&mut db).is_empty());
+    assert!(install(&mut db, spec.as_ref(), env(T + 1), Some(T), 74).is_err());
+    assert!(validate_recovered_runtime(&mut db, spec.as_ref(), T + 1).is_err());
+    for delta in [None, Some(&config)] {
+        assert!(prepare_post_block(&mut db, delta, Some(T - 2), 72, T - 1, true).is_err());
     }
-    let mut wrong_task = seeded_db();
-    insert_code(
-        &mut wrong_task,
-        NATIVE_ORACLE_ADDRESS,
-        Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME),
-    );
-    insert_code(&mut wrong_task, ORACLE_TASK_CONFIG_ADDRESS, Bytes::from_static(&[0]));
-    assert!(gamma::apply_state_changes_for_block(
-        &mut DbHardforkState(&mut wrong_task),
-        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
-        74,
-        T + 1
-    )
-    .is_err());
+    insert_code(&mut db, BRIDGE_RECEIVER, receiver_code());
+    assert!(install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).is_err());
+    insert_code(&mut db, ORACLE_TASK_CONFIG_ADDRESS, Bytes::from_static(&[0]));
+    assert!(install(&mut db, spec.as_ref(), env(T + 1), Some(T), 74).is_err());
+    assert!(validate_recovered_runtime(&mut db, spec.as_ref(), T + 1).is_err());
 }
 
 #[test]
 fn oracle_task_install_partial_and_redundant_specialized_callback_reject() {
     let spec = spec();
-    let config = oracle_task_install_config(spec.as_ref()).unwrap().unwrap();
+    let config = delta_config(spec.as_ref()).unwrap().unwrap();
     let mut db = seeded_db();
     let mut overlay = InstallationOverlay { base: &mut db, changes: EvmState::default() };
     mutate(
@@ -629,7 +591,7 @@ fn oracle_task_install_reads_current_grevm_cache_and_rejects_malformed_before_mu
     executor
         .apply_state_change(core::iter::once((NATIVE_ORACLE_ADDRESS, cached)).collect())
         .unwrap();
-    assert!(executor.apply_oracle_task_install(env(T), T - 1, 73).is_err());
+    assert!(executor.apply_delta_on_epoch_change(env(T), T - 1, 73).is_err());
     let bundle = executor.take_bundle();
     assert!(
         !bundle.state.contains_key(&ORACLE_TASK_CONFIG_ADDRESS),
@@ -718,6 +680,10 @@ fn oracle_task_install_second_setter_failure_discards_successful_first_setter() 
         NATIVE_ORACLE_POST_FORK_CODE_HASH
     );
     assert!(snapshot(&mut db.inner).is_empty());
+    // The transient failure left the exact parent state available for a retry.
+    install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
+    assert_eq!(db.commits, 1);
+    assert_installed(&mut db.inner, T);
 }
 
 #[test]

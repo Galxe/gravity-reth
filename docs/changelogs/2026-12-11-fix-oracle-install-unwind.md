@@ -1,4 +1,4 @@
-# Preserve the Oracle installation rollback boundary
+# Preserve the Delta rollback boundary
 
 The historical execution stage collects one changeset per block while retaining
 the execution cache and the final state of the batch. Unwinding to the parent

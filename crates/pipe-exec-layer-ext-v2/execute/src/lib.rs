@@ -1243,7 +1243,7 @@ impl<Storage: GravityStorage> Core<Storage> {
         let mut executor = self
             .evm_config
             .parallel_executor_with_delegated_safety(state, DelegatedSafetyConfig::enabled());
-        executor.validate_installation_config().unwrap_or_else(|error| panic!("{error}"));
+        executor.validate_delta_config().unwrap_or_else(|error| panic!("{error}"));
         executor.apply_custom_precompiles(
             self.custom_precompiles_for_ordered_block(&ordered_block, parent_header),
         );
@@ -1322,7 +1322,7 @@ impl<Storage: GravityStorage> Core<Storage> {
             SystemTxnExecutionOutcome::EpochChanged { mut system_results, validators } => {
                 system_results.extend(fix_owner_results);
                 executor
-                    .apply_oracle_task_install(evm_env, parent_timestamp, block_number)
+                    .apply_delta_on_epoch_change(evm_env, parent_timestamp, block_number)
                     .unwrap_or_else(|error| panic!("{error}"));
                 let bundle = executor.take_bundle();
                 return system_txns_into_executed_ordered_block_result(

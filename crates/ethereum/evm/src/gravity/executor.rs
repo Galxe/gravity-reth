@@ -5,7 +5,7 @@ use super::{
     GravityChainReader, GravityEvm, GravityEvmFactory,
 };
 use crate::{
-    hardfork::{alpha, common::DbHardforkState, eip_2935, oracle_task_install},
+    hardfork::{alpha, common::DbHardforkState, delta, eip_2935},
     RethReceiptBuilder,
 };
 use alloc::{format, sync::Arc};
@@ -148,7 +148,7 @@ pub struct GravityBlockExecutor<'a, E> {
     /// block besides the one-shot hardfork changes.
     epoch_change: bool,
     parent_timestamp: Option<u64>,
-    installation: Option<reth_chainspec::OracleTaskInstallConfig>,
+    installation: Option<reth_chainspec::DeltaConfig>,
 }
 
 impl<E> GravityBlockExecutor<'_, E>
@@ -168,8 +168,8 @@ where
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
         // All three activation checks use the same canonical parent.
-        self.installation = reth_chainspec::oracle_task_install_config(chain_spec)
-            .map_err(BlockExecutionError::msg)?;
+        self.installation =
+            reth_chainspec::delta_config(chain_spec).map_err(BlockExecutionError::msg)?;
         if self.installation.as_ref().is_none_or(|c| timestamp < c.timestamp) &&
             !chain_spec.is_prague_active_at_timestamp(timestamp) &&
             !chain_spec
@@ -347,11 +347,12 @@ where
         }
 
         let number = self.block_number();
+        let timestamp = self.block_timestamp();
         let run_gamma = !self.epoch_change &&
             self.inner
                 .spec
                 .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Gamma, self.block_timestamp());
+                .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp);
         // Epoch blocks skip Ethereum post-execution, but can still cross the installation time.
         let (mut evm, result) = if self.epoch_change {
             (
@@ -366,16 +367,17 @@ where
         } else {
             self.inner.finish()?
         };
-        let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
-        oracle_task_install::apply_post_block(
+        if let Some(config) = delta::prepare_post_block(
             evm.db_mut(),
             self.installation.as_ref(),
-            env,
             self.parent_timestamp,
             number,
-            "rpc-committed-replay",
+            timestamp,
             run_gamma,
-        )?;
+        )? {
+            let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
+            delta::install_at_crossing(evm.db_mut(), config, env, number, "rpc-committed-replay")?;
+        }
         Ok((evm, result))
     }
 
@@ -395,9 +397,7 @@ where
 #[cfg(test)]
 mod oracle_task_install_tests {
     use super::*;
-    use crate::hardfork::oracle_task_install::tests::{
-        assert_installed, env, pre_gamma_db, seeded_db, spec,
-    };
+    use crate::hardfork::delta::tests::{assert_installed, env, pre_gamma_db, seeded_db, spec};
     use alloy_evm::EvmFactory;
     use alloy_primitives::{Address, Bytes, Log, LogData, U256};
     use alloy_sol_types::SolEvent;
@@ -482,9 +482,19 @@ mod oracle_task_install_tests {
     }
 
     #[test]
-    fn oracle_task_install_rpc_epoch_finish_crosses_gamma_and_install_together() {
-        assert_rpc_installation(pre_gamma_db(), false, 9);
-        assert_rpc_installation(pre_gamma_db(), true, 9);
+    fn oracle_task_install_rpc_rejects_crossing_both_forks_or_installing_late() {
+        for epoch in [false, true] {
+            for (parent, db) in [(9, pre_gamma_db()), (100, seeded_db())] {
+                let factory = GravityBlockExecutorFactory::new(
+                    spec(),
+                    Arc::new(Reader { reads: Default::default(), epoch, parent: Some(parent) }),
+                );
+                let evm = factory.evm_factory().create_evm(db, env(101));
+                let mut executor = factory.create_executor(evm, ctx(true));
+                executor.apply_pre_execution_changes().unwrap();
+                assert!(executor.finish().is_err());
+            }
+        }
     }
 
     fn assert_rpc_installation(db: CacheDB<EmptyDB>, epoch: bool, parent: u64) {

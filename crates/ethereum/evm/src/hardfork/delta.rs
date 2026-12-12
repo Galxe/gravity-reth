@@ -1,11 +1,15 @@
-//! Atomic, timestamp-crossing Receiver, Oracle runtime and bridge task installation.
+//! Delta installs the missing Testnet Bridge at the end of one block.
+//! Historical Gamma and its deployed bytecode are independent of Delta.
 
-use super::gamma::{NATIVE_ORACLE_ADDRESS, ORACLE_TASK_CONFIG_ADDRESS};
+use super::gamma::{
+    NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
+    ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH,
+};
 use alloc::{format, vec::Vec};
 use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
-use reth_chainspec::{oracle_task_install_config, EthChainSpec, OracleTaskInstallConfig};
+use reth_chainspec::{delta_config, DeltaConfig, EthChainSpec};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -19,7 +23,7 @@ const GOVERNANCE: Address = address!("00000000000000000000000000000001625f3000")
 
 // Contracts 174123adf25395d0490210a3fad46e6018e10366, solc 0.8.30,
 // optimizer 200, via IR, Prague, metadata bytecode hash disabled.
-pub(crate) const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
+const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
     b256!("13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74");
 const NATIVE_ORACLE_CALLBACK_RUNTIME: &[u8] =
     include_bytes!("bytecodes/oracle_task_install/NativeOracle.bin");
@@ -60,7 +64,7 @@ sol! {
 pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<(), BlockExecutionError> {
-    if let Some(config) = oracle_task_install_config(spec).map_err(BlockExecutionError::msg)? {
+    if let Some(config) = delta_config(spec).map_err(BlockExecutionError::msg)? {
         checked_receiver_runtime(&config)?;
     }
     Ok(())
@@ -72,87 +76,81 @@ pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
     spec: &S,
     recovered_timestamp: u64,
 ) -> Result<(), BlockExecutionError> {
-    let Some(config) = oracle_task_install_config(spec)
+    let Some(config) = delta_config(spec)
         .map_err(BlockExecutionError::msg)?
         .filter(|config| recovered_timestamp >= config.timestamp)
     else {
         return Ok(())
     };
-    check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
-    check_code(db, BRIDGE_RECEIVER, config.receiver_code_hash)
+    check_installed_code(db, &config)
 }
 
-/// A crossing runs both migrations in one overlay, even on an epoch block.
-/// Otherwise only ordinary blocks run the historical idempotent Gamma step.
-pub(crate) fn apply_post_block<DB: alloy_evm::Database + DatabaseCommit>(
+// Governance may edit task bytes or change the callback after installation.
+fn check_installed_code<DB: Database>(
     db: &mut DB,
-    installation: Option<&OracleTaskInstallConfig>,
-    env: EvmEnv,
+    config: &DeltaConfig,
+) -> Result<(), BlockExecutionError> {
+    check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
+    check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
+    check_code(db, BRIDGE_RECEIVER, config.receiver_code_hash)?;
+    Ok(())
+}
+
+/// Apply historical Gamma until Delta. Only the crossing needs a system-call EVM.
+/// The old code hash alone cannot distinguish a timestamp jump from a missed fork.
+pub(crate) fn prepare_post_block<'a, DB: alloy_evm::Database + DatabaseCommit>(
+    db: &mut DB,
+    delta: Option<&'a DeltaConfig>,
     parent_timestamp: Option<u64>,
     block_number: u64,
-    execution_path: &'static str,
+    timestamp: u64,
     run_gamma: bool,
-) -> Result<(), BlockExecutionError> {
-    let timestamp: u64 = env.block_env.timestamp.saturating_to();
-    if let Some(config) = installation.filter(|config| timestamp >= config.timestamp) {
-        let parent = parent_timestamp.ok_or_else(|| failure("missing parent timestamp"))?;
-        if parent < config.timestamp {
-            return install_at_crossing(db, config, env, block_number, execution_path)
+) -> Result<Option<&'a DeltaConfig>, BlockExecutionError> {
+    let Some(config) = delta.filter(|d| timestamp >= d.timestamp) else {
+        if run_gamma {
+            super::gamma::apply_state_changes(
+                &mut super::common::DbHardforkState(db),
+                block_number,
+                timestamp,
+            )?;
         }
+        return Ok(None)
+    };
+    let parent = parent_timestamp.ok_or_else(|| failure("missing parent timestamp"))?;
+    if parent < config.gamma_time {
+        return Err(failure("Gamma must already be active in the parent block"))
     }
-    if run_gamma {
-        super::gamma::apply_state_changes_for_block(
-            &mut super::common::DbHardforkState(db),
-            installation,
-            block_number,
-            timestamp,
-        )?;
+    if parent < config.timestamp {
+        return Ok(Some(config))
     }
-    Ok(())
+    check_installed_code(db, config)?;
+    Ok(None)
 }
 
 /// Calls use revm's fixed system-call gas budget, no normal transaction validation,
 /// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
-fn install_at_crossing<DB: Database + DatabaseCommit>(
+pub(crate) fn install_at_crossing<DB: Database + DatabaseCommit>(
     db: &mut DB,
-    config: &OracleTaskInstallConfig,
+    config: &DeltaConfig,
     env: EvmEnv,
     block_number: u64,
     execution_path: &'static str,
 ) -> Result<(), BlockExecutionError> {
     let timestamp: u64 = env.block_env.timestamp.saturating_to();
+    let native = check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH)?;
+    check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
     let mut overlay = InstallationOverlay { base: db, changes: EvmState::default() };
-    // An epoch block may be the first block to cross both fork timestamps.
-    // Stage the prerequisite here so every installation path sees Gamma code,
-    // and a later installation failure commits neither migration.
-    super::gamma::apply_state_changes_for_block(
-        &mut super::common::DbHardforkState(&mut overlay),
-        Some(config),
-        block_number,
-        timestamp,
-    )?;
-    let native = overlay
-        .basic(NATIVE_ORACLE_ADDRESS)
-        .map_err(BlockExecutionError::other)?
-        .ok_or_else(|| failure("NativeOracle account is missing"))?;
-    let upgraded = native.code_hash == NATIVE_ORACLE_CALLBACK_CODE_HASH;
-    let receiver_installed = ensure_receiver(&mut overlay, config)?;
+    let before = configuration(&mut overlay, &env, config)?;
+    if !before.is_empty() {
+        return Err(failure("expected empty Testnet Bridge configuration"))
+    }
+    install_receiver(&mut overlay, config)?;
     if query(&mut overlay, &env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
         query(&mut overlay, &env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
     {
         return Err(failure("Receiver trust does not match installation inputs"))
     }
 
-    let before = configuration(&mut overlay, &env, config)?;
-    let matching = before.matches(config, timestamp);
-    if upgraded && matching && !receiver_installed {
-        tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
-            action = "idempotent", execution_path, "oracle_task_install_applied");
-        return Ok(())
-    }
-    if upgraded || (!matching && !before.is_empty()) {
-        return Err(failure("partial or conflicting bridge configuration"))
-    }
     let mut replacement = Account::from(AccountInfo {
         code_hash: NATIVE_ORACLE_CALLBACK_CODE_HASH,
         code: Some(Bytecode::new_raw(Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME))),
@@ -160,30 +158,26 @@ fn install_at_crossing<DB: Database + DatabaseCommit>(
     });
     replacement.mark_touch();
     overlay.commit(core::iter::once((NATIVE_ORACLE_ADDRESS, replacement)).collect());
-    if !matching {
-        mutate(
-            &mut overlay,
-            &env,
-            ORACLE_TASK_CONFIG_ADDRESS,
-            setTaskCall {
-                sourceType: 0,
-                sourceId: config.source_id,
-                taskName: config.task_name,
-                config: config.task_config.clone(),
-            },
-        )?;
-        mutate(
-            &mut overlay,
-            &env,
-            NATIVE_ORACLE_ADDRESS,
-            setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
-        )?;
-    }
+    mutate(
+        &mut overlay,
+        &env,
+        ORACLE_TASK_CONFIG_ADDRESS,
+        setTaskCall {
+            sourceType: 0,
+            sourceId: config.source_id,
+            taskName: config.task_name,
+            config: config.task_config.clone(),
+        },
+    )?;
+    mutate(
+        &mut overlay,
+        &env,
+        NATIVE_ORACLE_ADDRESS,
+        setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
+    )?;
     let after = configuration(&mut overlay, &env, config)?;
-    check_code(&mut overlay, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
-    let expected_updated_at = if matching { before.updated_at } else { timestamp };
+    check_installed_code(&mut overlay, config)?;
     if !after.matches(config, timestamp) ||
-        after.updated_at != expected_updated_at ||
         after.other_source_types().ne(before.other_source_types())
     {
         return Err(failure("installation postconditions failed"))
@@ -192,17 +186,15 @@ fn install_at_crossing<DB: Database + DatabaseCommit>(
     db.commit(changes);
     tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
         source_id = ?config.source_id, task_name = ?config.task_name,
-        action = "installed", execution_path, "oracle_task_install_applied");
+        fork = "Delta", action = "installed", execution_path, "oracle_task_install_applied");
     Ok(())
 }
 
 fn failure(detail: &str) -> BlockExecutionError {
-    BlockExecutionError::msg(format!("OracleTaskInstall: {detail}"))
+    BlockExecutionError::msg(format!("Delta: {detail}"))
 }
 
-fn checked_receiver_runtime(
-    config: &OracleTaskInstallConfig,
-) -> Result<Bytes, BlockExecutionError> {
+fn checked_receiver_runtime(config: &DeltaConfig) -> Result<Bytes, BlockExecutionError> {
     let runtime = bridge_receiver_runtime(config.source_id, config.trusted_bridge);
     let derived = keccak256(&runtime);
     if derived != config.receiver_code_hash {
@@ -216,16 +208,13 @@ fn checked_receiver_runtime(
 
 /// Stage only an absent or unused empty-code account. A prefunding transfer must
 /// not prevent activation, and existing account fields/storage must survive.
-fn ensure_receiver<DB: Database>(
+fn install_receiver<DB: Database>(
     overlay: &mut InstallationOverlay<'_, DB>,
-    config: &OracleTaskInstallConfig,
-) -> Result<bool, BlockExecutionError> {
+    config: &DeltaConfig,
+) -> Result<(), BlockExecutionError> {
     let runtime = checked_receiver_runtime(config)?;
     let previous = overlay.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
     if let Some(info) = &previous {
-        if info.code_hash == config.receiver_code_hash {
-            return Ok(false)
-        }
         if info.nonce != 0 || (info.code_hash != B256::ZERO && info.code_hash != keccak256([])) {
             return Err(failure("Receiver account conflicts with installation inputs"))
         }
@@ -242,14 +231,14 @@ fn ensure_receiver<DB: Database>(
         receiver.status |= AccountStatus::Created;
     }
     overlay.commit(core::iter::once((BRIDGE_RECEIVER, receiver)).collect());
-    Ok(true)
+    Ok(())
 }
 
 fn check_code<DB: Database>(
     db: &mut DB,
     address: Address,
     expected: B256,
-) -> Result<(), BlockExecutionError> {
+) -> Result<AccountInfo, BlockExecutionError> {
     let info = db
         .basic(address)
         .map_err(BlockExecutionError::other)?
@@ -260,7 +249,7 @@ fn check_code<DB: Database>(
             info.code_hash,
         )))
     }
-    Ok(())
+    Ok(info)
 }
 
 /// Reads pass through to the execution cache; runtime and setter diffs commit together.
@@ -396,13 +385,12 @@ impl Configuration {
             self.default_callback.is_zero() &&
             self.specialized_callback.is_zero()
     }
-    fn matches(&self, expected: &OracleTaskInstallConfig, timestamp: u64) -> bool {
+    fn matches(&self, expected: &DeltaConfig, timestamp: u64) -> bool {
         self.source_types.iter().filter(|source| **source == 0).count() == 1 &&
             self.source_ids == [expected.source_id] &&
             self.names == [expected.task_name] &&
             self.config == expected.task_config &&
-            self.updated_at > 0 &&
-            self.updated_at <= timestamp &&
+            self.updated_at == timestamp &&
             self.default_callback == BRIDGE_RECEIVER &&
             self.specialized_callback.is_zero()
     }
@@ -411,7 +399,7 @@ impl Configuration {
 fn configuration<DB: Database>(
     db: &mut InstallationOverlay<'_, DB>,
     env: &EvmEnv,
-    config: &OracleTaskInstallConfig,
+    config: &DeltaConfig,
 ) -> Result<Configuration, BlockExecutionError> {
     let task = query(
         db,

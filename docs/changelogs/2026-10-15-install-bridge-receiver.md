@@ -1,4 +1,4 @@
-# Testnet bridge installation hardfork
+# Delta hardfork for the Testnet Bridge
 
 This is the Reth implementation record for [Issue #131](https://github.com/Galxe/mono-grav/issues/131).
 [Mono's upgrade and reproduction guide](https://github.com/Galxe/mono-grav/blob/codex/issue131-oracle-install-e2e/docs/changelogs/2026-10-15-oracle-install-missing-receiver.md)
@@ -42,24 +42,31 @@ The object accepts exactly those five fields. Both installation keys absent disa
 installation; malformed explicit inputs reject execution. Other chains ignore them.
 Freeze public-network values before release; test fixtures do not select them.
 
-Source type 0 must be empty or fully matching, without a specialized callback override.
-Conflicting/partial state fails before the overlay commits. Matching state retains its
-configuration timestamp; H+1 never overwrites later governance edits. Existing account
-fields, Oracle nonce/progress/history and unrelated source types are preserved.
+Gamma must already be active in the parent. The two Oracle runtimes must be the
+historical Gamma pair. Source type 0 must be empty, with no default callback or
+override for this source. The Receiver address may be prefunded but must have no
+code or nonce. Delta rejects preinstalled or partial state. Other source types,
+balances, Oracle progress and history survive the transition.
 
 ## 4. Implementation
 
-`chainspec/src/oracle_task_install.rs` owns parsing shared with SDK startup validation.
-`ethereum/evm/src/hardfork/oracle_task_install.rs` owns the single migration and overlay;
-its unit tests are in `oracle_task_install/tests.rs`. Canonical normal/epoch execution,
-staged history and committed-block RPC replay supply real parent timestamps to it.
-RPC simulation does not install. ExEx backfill is outside this rollout's scope.
+`chainspec/src/delta.rs` parses the original keys for Reth and SDK.
+`ethereum/evm/src/hardfork/delta.rs` owns the transition. Canonical execution
+(including epoch changes), staged history and committed-block RPC replay supply
+the real parent timestamp. RPC simulation does not install. ExEx backfill is
+outside this rollout.
 
-The installer stages Gamma inside its overlay, including when an epoch block
-crosses both timestamps. Gamma verifies the Oracle code pair before installation. Runtime changes and both Solidity setters
-commit together; a failure discards the staged changes. Gamma recognizes the exact
-successor runtime only in the configured, activated scope. Historical Gamma bytes stay
-frozen. The [runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
+A block at T+3 with the old Gamma code could follow T-1 or T+1. Only the first
+parent permits installation. The second means the node missed the fork.
+Only H builds the installation EVM. The overlay lets both setters read earlier
+writes and commits once after checking the Receiver bindings, all three runtimes,
+task, actual block timestamp and callback. A failure discards all installation
+writes. Subsequent blocks and recovery check the three runtimes without
+reapplying Gamma or rewriting governed values. Those hashes alone cannot prove
+the original contents of mutable storage. Verify H by replay when necessary.
+
+Historical Gamma code and bytes stay frozen. The
+[runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
 records Contracts sources, compiler settings, hashes and Receiver immutable offsets.
 
 ## 5. Focused verification commands
@@ -70,13 +77,13 @@ Builds and runtime tests run on Gravity Dev. Owning checks:
 cargo test --locked -p reth-chainspec oracle_task_install
 cargo test --locked -p reth-evm-ethereum oracle_task_install
 cargo test --locked -p reth-stages oracle_task_install_staged_history
-export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=mold"
+export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld"
 unset GRETH_DISABLE_PIPE_EXECUTION
 cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump --test gravity_pipe oracle_task_install::oracle_task_install_canonical_pipe_epoch_boundary -- --exact --nocapture --test-threads=1
-cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump --test gravity_pipe oracle_task_install::oracle_task_install_canonical_pipe_epoch_boundary_crosses_gamma_together -- --exact --nocapture --test-threads=1
+cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump --test gravity_pipe oracle_task_install::oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_delta -- --exact --nocapture --test-threads=1
 ```
 
-The recorded Dev builder provides `mold`. Run canonical cases in separate processes
+Run canonical cases in separate processes
 (or nextest): the node harness initializes process-global `GLOBAL_CONFIG` once.
 Tests cover state preservation, rollback, H/H+1, epoch returns, replay and simulation
 boundaries. The empty-block Grevm test covers installation hooks/accounting, not
@@ -89,4 +96,6 @@ implementation and retains the release revision of Gravity Aptos. The
 [Gravity DEV acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
 cover callback continuation and installation with original-database replay.
 [Roadmap #161](https://github.com/Galxe/mono-grav/issues/161) tracks public
-activation and the separate Mainnet migration.
+activation. [Mainnet #145](https://github.com/Galxe/mono-grav/issues/145) upgrades
+to the final corrected contracts in one step and preserves the existing Receiver,
+Task, callback, nonce and history. Delta is Testnet-only.

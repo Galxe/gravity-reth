@@ -16,12 +16,12 @@ mod constants;
 pub use constants::*;
 
 mod api;
+mod delta;
 /// Gravity-specific hardforks module.
 mod gravity;
 pub mod gravity_system_contracts;
 /// The chain info module.
 mod info;
-mod oracle_task_install;
 /// The chain spec module.
 mod spec;
 
@@ -31,13 +31,13 @@ pub use reth_ethereum_forks::*;
 
 pub use alloy_evm::EvmLimitParams;
 pub use api::EthChainSpec;
+pub use delta::{delta_config, DeltaConfig};
 pub use gravity::{
     is_block_gas_last_gate_active, is_eip7702_lockdown_active, is_gravity_system_caller,
     is_system_tx_gas_exempt, system_txs_form_head_prefix, GravityHardfork,
     GRAVITY_TX_SKIPPED_LOG_ADDRESS, LONGEVITY_TESTNET_CHAIN_ID, SYSTEM_CALLER,
 };
 pub use info::ChainInfo;
-pub use oracle_task_install::{oracle_task_install_config, OracleTaskInstallConfig};
 #[cfg(any(test, feature = "test-utils"))]
 pub use spec::test_fork_ids;
 pub use spec::{

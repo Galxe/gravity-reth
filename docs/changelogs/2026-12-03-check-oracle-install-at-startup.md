@@ -1,4 +1,4 @@
-# fix: check Testnet Oracle installation at startup
+# Check Testnet Delta at startup
 
 ## 1. Background
 
@@ -7,12 +7,12 @@ The [Bridge hardfork](2026-10-15-install-bridge-receiver.md) installs its state 
 ## 2. Behavior
 
 - F1. Reject startup if `receiverCodeHash` differs from the runtime derived from `sourceId` and `trustedBridge`.
-- F2. Reject recovery if an explicitly configured Testnet database has reached activation and either installed runtime is missing or has an unexpected hash. The operator can restore a valid checkpoint or replay from before activation.
+- F2. Reject recovery if an explicitly configured Testnet database has reached activation and any required runtime is missing or has an unexpected hash. The operator can restore a valid checkpoint or replay from before activation.
 - B1. A valid pre-activation checkpoint can catch up through the ordinary installation path. A valid post-activation checkpoint can restart after governance changes to the task or callback.
 
 ## 3. Design
 
-Share the frozen Receiver validation between startup and installation. Validate the two installed code hashes once, using the post-state of the recovered execution block. The activation boundary, block execution rules and governance-managed settings retain their existing semantics.
+Share the frozen Receiver validation between startup and installation. Check NativeOracle, OracleTaskConfig and the Receiver, using the post-state of the recovered execution block. The activation boundary, block execution rules and governance-managed settings retain their existing semantics.
 
 ## 4. Implementation
 

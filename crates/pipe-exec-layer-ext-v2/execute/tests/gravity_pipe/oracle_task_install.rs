@@ -1,7 +1,7 @@
-//! Installation at the real canonical pipe's epoch-change early return.
+//! Testnet Delta at the real canonical pipe's epoch-change early return.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
-use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
 use gravity_storage::block_view_storage::BlockViewStorage;
 use reth_node_builder::EngineNodeLauncher;
@@ -58,11 +58,11 @@ fn oracle_task_install_canonical_pipe_epoch_boundary() {
 }
 
 #[test]
-fn oracle_task_install_canonical_pipe_epoch_boundary_crosses_gamma_together() {
+fn oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_delta() {
     run_epoch_boundary_case(true);
 }
 
-fn run_epoch_boundary_case(same_block_gamma: bool) {
+fn run_epoch_boundary_case(jump_over_delta: bool) {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let install_time = start + 3;
     let mut genesis: serde_json::Value =
@@ -71,8 +71,9 @@ fn run_epoch_boundary_case(same_block_gamma: bool) {
     for fork in ["pragueTime", "alphaTime", "betaTime"] {
         genesis["config"][fork] = json!(0);
     }
-    genesis["config"]["gammaTime"] = json!(start + if same_block_gamma { 2 } else { 1 });
-    genesis["config"]["oracleTaskInstallTime"] = json!(install_time);
+    genesis["config"]["gammaTime"] = json!(start + 1);
+    genesis["config"]["oracleTaskInstallTime"] =
+        json!(if jump_over_delta { install_time - 1 } else { install_time });
     genesis["config"]["oracleTaskInstall"] = json!({
         "sourceId": "0x1", "taskName": B256::repeat_byte(1),
         "taskConfig": "0x616263", "receiverCodeHash": keccak256(receiver_runtime()),
@@ -89,22 +90,17 @@ fn run_epoch_boundary_case(same_block_gamma: bool) {
     genesis["alloc"]["0x00000000000000000000000000000001625f1005"]["storage"]["0x00"] =
         json!(B256::from((U256::from(1) << 136) | U256::from(1_000_000)));
 
-    let data_dir = if same_block_gamma {
-        "data/oracle_task_install_epoch_same_block_gamma"
+    let data_dir = if jump_over_delta {
+        "data/oracle_task_install_epoch_jump_over_delta"
     } else {
         "data/oracle_task_install_epoch"
     };
     node::run_node(&genesis.to_string(), data_dir, move |builder| {
-        run_epoch_boundary(builder, start, install_time, same_block_gamma)
+        run_epoch_boundary(builder, start, install_time)
     });
 }
 
-async fn run_epoch_boundary(
-    builder: Builder,
-    start: u64,
-    install_time: u64,
-    same_block_gamma: bool,
-) -> eyre::Result<()> {
+async fn run_epoch_boundary(builder: Builder, start: u64, install_time: u64) -> eyre::Result<()> {
     let handle = builder
         .with_types_and_provider::<EthereumNode, BlockchainProvider<_>>()
         .with_components(EthereumNode::gravity_components())
@@ -151,21 +147,12 @@ async fn run_epoch_boundary(
         let gamma_hash = keccak256(include_bytes!(
             "../../../../ethereum/evm/src/hardfork/bytecodes/gamma/NativeOracle.bin"
         ));
-        if same_block_gamma {
-            assert_eq!(
-                keccak256(chain.code(NATIVE_ORACLE, first.number)),
-                b256!("30dd3888ce26735c0d6c5a036b48a1de668dd5506efa7588ce450f976da28255")
-            );
-        } else {
-            assert_eq!(keccak256(chain.code(NATIVE_ORACLE, first.number)), gamma_hash);
-        }
-        if !same_block_gamma {
-            assert!(read(&chain, TASK_CONFIG, getSourceTypesCall {}, first.number).is_empty());
-            assert_eq!(
-                read(&chain, NATIVE_ORACLE, getDefaultCallbackCall { sourceType: 0 }, first.number),
-                Address::ZERO
-            );
-        }
+        assert_eq!(keccak256(chain.code(NATIVE_ORACLE, first.number)), gamma_hash);
+        assert!(read(&chain, TASK_CONFIG, getSourceTypesCall {}, first.number).is_empty());
+        assert_eq!(
+            read(&chain, NATIVE_ORACLE, getDefaultCallbackCall { sourceType: 0 }, first.number),
+            Address::ZERO
+        );
     });
     let activation = tokio::time::timeout(
         BLOCK_TIMEOUT,

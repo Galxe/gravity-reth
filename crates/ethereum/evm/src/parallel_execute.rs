@@ -1,6 +1,6 @@
 //! Parallel EVM executor using Grevm
 
-use crate::RethReceiptBuilder;
+use crate::{hardfork::delta, RethReceiptBuilder};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip4895::Withdrawal, eip7685::Requests};
@@ -63,7 +63,7 @@ pub struct GrevmExecutor<DB, EvmConfig, ChainSpec> {
     /// Block-scoped grevm execution policy.
     grevm_config: GrevmConfig,
     /// Genesis is immutable. Parse once, retaining any error until before the first mutation.
-    installation: Result<Option<reth_chainspec::OracleTaskInstallConfig>, String>,
+    installation: Result<Option<reth_chainspec::DeltaConfig>, String>,
 }
 
 impl<DB, EvmConfig, ChainSpec> GrevmExecutor<DB, EvmConfig, ChainSpec>
@@ -99,7 +99,7 @@ where
         let report_db_metrics = get_gravity_config().report_db_metrics;
         Self {
             state: Some(ParallelState::new(db, true, report_db_metrics)),
-            installation: reth_chainspec::oracle_task_install_config(chain_spec.as_ref()),
+            installation: reth_chainspec::delta_config(chain_spec.as_ref()),
             chain_spec,
             evm_config: evm_config.clone(),
             system_caller,
@@ -109,39 +109,32 @@ where
     }
 
     /// The live pipe executes system transactions before calling `execute_one`.
-    pub fn validate_installation_config(&self) -> Result<(), BlockExecutionError> {
+    pub fn validate_delta_config(&self) -> Result<(), BlockExecutionError> {
         self.installation.as_ref().map(|_| ()).map_err(|err| BlockExecutionError::msg(err.clone()))
     }
 
     /// An epoch block exits before ordinary post-execution changes.
-    pub fn apply_oracle_task_install(
+    pub fn apply_delta_on_epoch_change(
         &mut self,
         env: EvmEnv,
         parent_timestamp: u64,
         block_number: u64,
     ) -> Result<(), BlockExecutionError> {
-        self.apply_post_block(env, Some(parent_timestamp), block_number, "grevm-epoch", false)
-    }
-
-    fn apply_post_block(
-        &mut self,
-        env: EvmEnv,
-        parent: Option<u64>,
-        number: u64,
-        path: &'static str,
-        run_gamma: bool,
-    ) -> Result<(), BlockExecutionError> {
-        let installation =
+        let config =
             self.installation.as_ref().map_err(|err| BlockExecutionError::msg(err.clone()))?;
-        crate::hardfork::oracle_task_install::apply_post_block(
-            self.state.as_mut().unwrap(),
-            installation.as_ref(),
-            env,
-            parent,
-            number,
-            path,
-            run_gamma,
-        )
+        let db = self.state.as_mut().unwrap();
+        let timestamp = env.block_env.timestamp.saturating_to();
+        if let Some(delta) = delta::prepare_post_block(
+            db,
+            config.as_ref(),
+            Some(parent_timestamp),
+            block_number,
+            timestamp,
+            false,
+        )? {
+            delta::install_at_crossing(db, delta, env, block_number, "grevm-epoch")?;
+        }
+        Ok(())
     }
 
     fn execute_block(
@@ -155,7 +148,7 @@ where
         if parent_timestamp.is_none() &&
             installation.as_ref().is_some_and(|config| block.timestamp() >= config.timestamp)
         {
-            return Err(BlockExecutionError::msg("OracleTaskInstall: missing parent timestamp"))
+            return Err(BlockExecutionError::msg("Delta: missing parent timestamp"))
         }
         self.apply_pre_execution_changes(block)?;
         let ExecuteOutput { receipts, gas_used } = if block.transaction_count() == 0 {
@@ -339,12 +332,24 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        let env = self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
         let gamma_active = self
             .chain_spec
             .gravity_hardforks()
             .is_fork_active_at_timestamp(GravityHardfork::Gamma, block.timestamp());
-        self.apply_post_block(env, parent_timestamp, block.number(), "grevm", gamma_active)?;
+        let config =
+            self.installation.as_ref().map_err(|err| BlockExecutionError::msg(err.clone()))?;
+        if let Some(delta) = delta::prepare_post_block(
+            state,
+            config.as_ref(),
+            parent_timestamp,
+            block.number(),
+            block.timestamp(),
+            gamma_active,
+        )? {
+            let env =
+                self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
+            delta::install_at_crossing(state, delta, env, block.number(), "grevm")?;
+        }
 
         // Note: `SystemCaller::try_on_state_with` (source-aware `OnStateHook` notification)
         // was removed from alloy-evm in 0.36 together with `StateChangeSource` /

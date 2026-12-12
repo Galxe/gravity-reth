@@ -1,4 +1,5 @@
-//! Deterministic inputs for the Testnet bridge-task installation hardfork.
+//! Delta installs the Testnet Bridge after Gamma. The genesis keys remain
+//! `oracleTaskInstallTime` and `oracleTaskInstall` for existing deployments.
 
 use crate::{EthChainSpec, LONGEVITY_TESTNET_CHAIN_ID};
 use alloc::{format, string::String};
@@ -6,9 +7,11 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 
 /// Complete immutable input for the one-shot bridge installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OracleTaskInstallConfig {
+pub struct DeltaConfig {
     /// Unix seconds at which the installation boundary is crossed.
     pub timestamp: u64,
+    /// Gamma must already be active in the parent of the Delta block.
+    pub gamma_time: u64,
     /// External source chain identifier.
     pub source_id: U256,
     /// The sole task name for this source.
@@ -25,9 +28,7 @@ pub struct OracleTaskInstallConfig {
 ///
 /// `From<Genesis>` remains infallible. Gravity execution validates this result
 /// before mutating block state. Other chains never execute this migration.
-pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
-    spec: &S,
-) -> Result<Option<OracleTaskInstallConfig>, String> {
+pub fn delta_config<S: EthChainSpec + ?Sized>(spec: &S) -> Result<Option<DeltaConfig>, String> {
     if spec.chain().id() != LONGEVITY_TESTNET_CHAIN_ID {
         return Ok(None);
     }
@@ -36,7 +37,7 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
     if time.is_none() && config.is_none() {
         return Ok(None);
     }
-    let error = |detail: &str| format!("OracleTaskInstall: {detail}");
+    let error = |detail: &str| format!("Delta: {detail}");
     let timestamp = time
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| error("oracleTaskInstallTime must be a Unix-seconds integer"))?;
@@ -83,8 +84,9 @@ pub fn oracle_task_install_config<S: EthChainSpec + ?Sized>(
     if timestamp <= spec.genesis().timestamp || gamma >= timestamp {
         return Err(error("installation must follow genesis and gammaTime"));
     }
-    Ok(Some(OracleTaskInstallConfig {
+    Ok(Some(DeltaConfig {
         timestamp,
+        gamma_time: gamma,
         source_id,
         task_name,
         task_config,
@@ -120,7 +122,7 @@ mod tests {
     #[test]
     fn oracle_task_install_strict_schema_and_other_chain_scope() {
         let base = genesis();
-        let config = oracle_task_install_config(&ChainSpec::from(base.clone())).unwrap().unwrap();
+        let config = delta_config(&ChainSpec::from(base.clone())).unwrap().unwrap();
         assert_eq!(config.timestamp, 30);
         assert_eq!(config.source_id, U256::from(123));
         assert_eq!(config.task_config.as_ref(), b"abc");
@@ -133,19 +135,19 @@ mod tests {
         ] {
             let mut invalid = base.clone();
             invalid.config.extra_fields.insert(key.into(), value);
-            assert!(oracle_task_install_config(&ChainSpec::from(invalid.clone())).is_err());
+            assert!(delta_config(&ChainSpec::from(invalid.clone())).is_err());
             invalid.config.chain_id = 1625;
-            assert!(oracle_task_install_config(&ChainSpec::from(invalid)).unwrap().is_none());
+            assert!(delta_config(&ChainSpec::from(invalid)).unwrap().is_none());
         }
         for key in ["oracleTaskInstall", "oracleTaskInstallTime", "gammaTime"] {
             let mut invalid = base.clone();
             invalid.config.extra_fields.remove(key);
-            assert!(oracle_task_install_config(&ChainSpec::from(invalid)).is_err());
+            assert!(delta_config(&ChainSpec::from(invalid)).is_err());
         }
         let mut disabled = base;
         disabled.config.extra_fields.remove("oracleTaskInstall");
         disabled.config.extra_fields.remove("oracleTaskInstallTime");
-        assert!(oracle_task_install_config(&ChainSpec::from(disabled)).unwrap().is_none());
+        assert!(delta_config(&ChainSpec::from(disabled)).unwrap().is_none());
     }
 
     #[test]
@@ -154,7 +156,7 @@ mod tests {
             let mut input = genesis();
             input.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["sourceId"] =
                 json!(format!("{source_id:#x}"));
-            oracle_task_install_config(&ChainSpec::from(input))
+            delta_config(&ChainSpec::from(input))
         };
 
         let largest = U256::from(u64::MAX);
@@ -185,7 +187,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .insert(key.into(), value);
-            assert!(oracle_task_install_config(&ChainSpec::from(invalid)).is_err(), "{key}");
+            assert!(delta_config(&ChainSpec::from(invalid)).is_err(), "{key}");
         }
     }
 }

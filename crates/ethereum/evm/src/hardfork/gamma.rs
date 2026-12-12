@@ -13,7 +13,6 @@
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
 use alloy_primitives::{address, b256, Address, Bytes, B256};
-use reth_chainspec::OracleTaskInstallConfig;
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -73,7 +72,6 @@ const UPGRADES: [CodeUpgrade; 2] = [
 /// state is accepted as an idempotent replay, while missing, unknown, or
 /// partially upgraded state fails closed before any migration diff is committed.
 /// The caller is responsible for checking the configured activation timestamp.
-#[cfg(test)]
 pub(crate) fn apply_state_changes<Executor>(
     executor: &mut Executor,
     block_number: u64,
@@ -82,21 +80,6 @@ pub(crate) fn apply_state_changes<Executor>(
 where
     Executor: HardforkState + ?Sized,
 {
-    apply_state_changes_for_block(executor, None, block_number, block_timestamp)
-}
-
-/// Recognize the exact successor runtime only in the activated installer scope.
-/// The historical Gamma code pair and all other hash checks remain mandatory.
-pub(crate) fn apply_state_changes_for_block<Executor>(
-    executor: &mut Executor,
-    installation: Option<&OracleTaskInstallConfig>,
-    block_number: u64,
-    block_timestamp: u64,
-) -> Result<(), BlockExecutionError>
-where
-    Executor: HardforkState + ?Sized,
-{
-    let successor_active = installation.is_some_and(|config| block_timestamp >= config.timestamp);
     let mut previous_accounts = Vec::with_capacity(UPGRADES.len());
     let mut pre_fork_count = 0;
     let mut post_fork_count = 0;
@@ -111,12 +94,7 @@ where
 
         if info.code_hash == upgrade.pre_fork_hash {
             pre_fork_count += 1;
-        } else if info.code_hash == upgrade.post_fork_hash ||
-            (successor_active &&
-                upgrade.address == NATIVE_ORACLE_ADDRESS &&
-                info.code_hash ==
-                    super::oracle_task_install::NATIVE_ORACLE_CALLBACK_CODE_HASH)
-        {
+        } else if info.code_hash == upgrade.post_fork_hash {
             post_fork_count += 1;
         } else {
             return Err(BlockExecutionError::msg(format!(
