@@ -1,6 +1,9 @@
 //! Parallel EVM executor using Grevm
 
-use crate::{hardfork::delta, RethReceiptBuilder};
+use crate::{
+    hardfork::{delta, gamma},
+    RethReceiptBuilder,
+};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip4895::Withdrawal, eip7685::Requests};
@@ -60,9 +63,6 @@ pub struct GrevmExecutor<DB, EvmConfig, ChainSpec> {
     custom_precompiles: Option<Arc<Vec<(Address, DynParallelPrecompile)>>>,
     /// Block-scoped grevm execution policy.
     grevm_config: GrevmConfig,
-    /// History batches start at a known parent. The live pipe handles activation
-    /// before metadata and leaves this unset for subsequent user execution.
-    pub(crate) history_parent_timestamp: Option<u64>,
 }
 
 impl<DB, EvmConfig, ChainSpec> GrevmExecutor<DB, EvmConfig, ChainSpec>
@@ -103,7 +103,6 @@ where
             system_caller,
             custom_precompiles: None,
             grevm_config,
-            history_parent_timestamp: None,
         }
     }
 
@@ -133,23 +132,6 @@ where
         &mut self,
         block: &RecoveredBlock<Block>,
     ) -> Result<(), BlockExecutionError> {
-        if let Some(parent) = self.history_parent_timestamp {
-            if let Some(config) =
-                delta::activation_config(self.chain_spec.as_ref(), block.timestamp(), parent)?
-            {
-                let env =
-                    self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
-                delta::install_bridge(
-                    self.state.as_mut().unwrap(),
-                    &config,
-                    &env,
-                    block.number(),
-                    "grevm",
-                )?;
-            }
-            self.history_parent_timestamp = Some(block.timestamp());
-        }
-
         // revm v40+ dropped pre-EIP-161 support: both the DB layer and grevm's
         // `ParallelState` always apply post-Spurious-Dragon commit semantics, so the
         // caller-side `set_state_clear_flag` toggle has been removed.
@@ -313,8 +295,8 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        if delta::run_gamma(self.chain_spec.as_ref(), block.timestamp()) {
-            crate::hardfork::gamma::apply_state_changes(self, block.number(), block.timestamp())?;
+        if gamma::should_apply(self.chain_spec.as_ref(), block.timestamp()) {
+            gamma::apply_state_changes(self, block.number(), block.timestamp())?;
         }
 
         // Note: `SystemCaller::try_on_state_with` (source-aware `OnStateHook` notification)

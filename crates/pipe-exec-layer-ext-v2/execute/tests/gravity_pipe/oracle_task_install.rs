@@ -1,7 +1,8 @@
-//! Testnet Delta at the real canonical pipe's epoch-change early return.
+//! Testnet Delta before metadata and the first user transaction in the canonical pipe.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
-use alloy_primitives::{address, hex, keccak256, Address, Bytes, B256, U256};
+use alloy_consensus::TxEip1559;
+use alloy_primitives::{address, hex, keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
 use gravity_storage::block_view_storage::BlockViewStorage;
 use reth_chainspec::gravity_system_contracts::{onBlockStartCall, BLOCK_ADDR};
@@ -16,6 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const CHAIN_ID: u64 = 7_771_625;
 const TASK_CONFIG: Address = address!("00000000000000000000000000000001625f1009");
 const NATIVE_ORACLE: Address = address!("00000000000000000000000000000001625f4000");
 const RECEIVER: Address = address!("595475934ed7d9faa7fca28341c2ce583904a44e");
@@ -77,6 +79,7 @@ sol! {
     struct OracleTask { bytes config; uint64 updatedAt; }
     function getSourceTypes() external view returns (uint32[]);
     function getSourceIds(uint32 sourceType) external view returns (uint256[]);
+    function getTaskCount(uint32 sourceType, uint256 sourceId) external view returns (uint256);
     function getTaskNames(uint32 sourceType, uint256 sourceId) external view returns (bytes32[]);
     function getTask(uint32 sourceType, uint256 sourceId, bytes32 taskName) external view returns (OracleTask);
     function getDefaultCallback(uint32 sourceType) external view returns (address);
@@ -90,20 +93,46 @@ fn read<C: SolCall>(chain: &Chain<'_>, address: Address, call: C, number: u64) -
 
 #[test]
 fn oracle_task_install_canonical_pipe_epoch_boundary() {
-    run_epoch_boundary_case(false);
+    run_boundary_case(false, None);
 }
 
 #[test]
 fn oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_delta() {
-    run_epoch_boundary_case(true);
+    run_boundary_case(true, None);
 }
 
-fn run_epoch_boundary_case(jump_over_delta: bool) {
+#[test]
+fn oracle_task_install_canonical_pipe_first_user_transaction() {
+    // A signed CREATE deploys the two getter results as its runtime. A later RPC replay cannot
+    // change what this transaction actually observed. Both outputs start at zero.
+    // Memory: selector at 28, source type 0 at 32, source id 1 at 64, results at 96 and 128.
+    let mut init = vec![op::PUSH1, 1, op::PUSH1, 64, op::MSTORE];
+    for (target, selector, len, out) in [
+        (TASK_CONFIG, getTaskCountCall::SELECTOR, 68, 96),
+        (NATIVE_ORACLE, getDefaultCallbackCall::SELECTOR, 36, 128),
+    ] {
+        init.push(op::PUSH4);
+        init.extend(selector);
+        init.extend([op::PUSH0, op::MSTORE, op::PUSH1, 32, op::PUSH1, out]);
+        init.extend([op::PUSH1, len, op::PUSH1, 28, op::PUSH20]);
+        init.extend_from_slice(target.as_slice());
+        init.extend([op::GAS, op::STATICCALL, op::POP]);
+    }
+    init.extend([op::PUSH1, 64, op::PUSH1, 96, op::RETURN]);
+    let tx = node::TestAccount::Alice.sign(TxEip1559 {
+        gas_limit: 200_000,
+        input: init.into(),
+        ..node::eip1559_tx(CHAIN_ID, 0, TxKind::Create)
+    });
+    run_boundary_case(false, Some(tx));
+}
+
+fn run_boundary_case(jump_over_delta: bool, user: Option<node::SignedTx>) {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let install_time = start + 3;
     let mut genesis: serde_json::Value =
         serde_json::from_str(include_str!("mainnet_genesis.json")).unwrap();
-    genesis["config"]["chainId"] = json!(7771625);
+    genesis["config"]["chainId"] = json!(CHAIN_ID);
     for fork in ["pragueTime", "alphaTime", "betaTime"] {
         genesis["config"][fork] = json!(0);
     }
@@ -127,17 +156,25 @@ fn run_epoch_boundary_case(jump_over_delta: bool) {
     genesis["alloc"]["0x00000000000000000000000000000001625f1005"]["storage"]["0x00"] =
         json!(B256::from((U256::from(1) << 136) | U256::from(1_000_000)));
 
-    let data_dir = if jump_over_delta {
+    let data_dir = if let Some(tx) = &user {
+        genesis["alloc"][format!("{:#x}", tx.sender)] = json!({ "balance": "0xde0b6b3a7640000" });
+        "data/oracle_task_install_first_user"
+    } else if jump_over_delta {
         "data/oracle_task_install_epoch_jump_over_delta"
     } else {
         "data/oracle_task_install_epoch"
     };
     node::run_node(&genesis.to_string(), data_dir, move |builder| {
-        run_epoch_boundary(builder, start, install_time)
+        run_boundary(builder, start, install_time, user)
     });
 }
 
-async fn run_epoch_boundary(builder: Builder, start: u64, install_time: u64) -> eyre::Result<()> {
+async fn run_boundary(
+    builder: Builder,
+    start: u64,
+    install_time: u64,
+    user: Option<node::SignedTx>,
+) -> eyre::Result<()> {
     let handle = builder
         .with_types_and_provider::<EthereumNode, BlockchainProvider<_>>()
         .with_components(EthereumNode::gravity_components())
@@ -192,25 +229,36 @@ async fn run_epoch_boundary(builder: Builder, start: u64, install_time: u64) -> 
             Address::ZERO
         );
     });
-    let activation = tokio::time::timeout(
-        BLOCK_TIMEOUT,
-        node.produce_block(BlockInput {
-            timestamp_us: install_time * 1_000_000,
-            may_change_epoch: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    .expect("installation epoch block persistence");
-    assert!(activation.epoch_changed, "exercise canonical EpochChanged early return");
+    let mut input = BlockInput {
+        timestamp_us: install_time * 1_000_000,
+        may_change_epoch: user.is_none(),
+        ..Default::default()
+    };
+    let user_hash = user.as_ref().map(node::SignedTx::hash);
+    if let Some(tx) = user {
+        input.transactions.push(tx.tx);
+        input.senders.push(tx.sender);
+    }
+    let activation = tokio::time::timeout(BLOCK_TIMEOUT, node.produce_block(input))
+        .await
+        .expect("installation block persistence");
+    assert_eq!(activation.epoch_changed, user_hash.is_none());
     assert_eq!(activation.timestamp, install_time);
-    assert_eq!(activation.epoch, first.epoch + 1);
+    assert_eq!(activation.epoch, first.epoch + u64::from(user_hash.is_none()));
     tokio::task::block_in_place(|| {
         let chain = Chain::new(&rpc, spec.chain.id());
+        if let Some(hash) = user_hash {
+            let receipt = chain.receipt(hash).expect("first user transaction was dropped");
+            assert!(receipt.status());
+            assert_eq!(receipt.block_hash, Some(activation.hash));
+            assert_eq!(receipt.transaction_index, Some(1), "immediately after metadata");
+            let observed = chain.code(receipt.contract_address.unwrap(), activation.number);
+            assert_eq!(observed, Bytes::from((U256::from(1), RECEIVER).abi_encode()));
+        }
         assert_eq!(
             chain.storage(BLOCK_ADDR, OBSERVED_RECEIVER, activation.number),
             keccak256(receiver_runtime()),
-            "Delta must be visible to onBlockStart before the epoch change"
+            "Delta must be visible to onBlockStart"
         );
         assert_eq!(chain.code(RECEIVER, activation.number), receiver_runtime());
         assert_eq!(read(&chain, RECEIVER, trustedBridgeCall {}, activation.number), BRIDGE);

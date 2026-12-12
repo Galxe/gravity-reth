@@ -60,11 +60,11 @@ schedule. Historical Gamma keeps its original block-end behavior up to H−1.
 
 - The live pipe applies Delta alongside Alpha before processing system transactions.
   An epoch change can return early with the installed state intact.
-- Historical execution bypasses the pipe. The stage supplies the checkpoint
-  header timestamp to the executor once per batch. Each block becomes the next
-  parent. Live user execution skips this history hook.
+- SDK restart and catch-up feed ordered blocks through the same pipe. At
+  startup, storage recovery aligns checkpoints to the recovered height.
 - Committed RPC replay uses the same crossing in `apply_activation_changes`.
-  Simulation skips it. ExEx backfill is outside this rollout.
+  Simulation skips it. Running the native Reth execution stage across Delta
+  manually or using ExEx backfill is outside this rollout.
 
 Upgrade all four validators with matching configuration before T. The SDK checks
 the three expected runtimes on recovery at or past T. Restore a valid checkpoint
@@ -75,36 +75,35 @@ governance changes to mutable task and callback storage remain in effect.
 
 Both Solidity setters read and write the current block state. Verify Receiver
 bindings, all three runtimes, task bytes, actual block timestamp and callback
-before processing transactions. Failure discards the live executor before write-back,
-the uncommitted history batch or the request-local RPC state. Retry from the
+before processing transactions. Failure discards the live executor before write-back
+or the request-local RPC state. Retry from the
 parent. An executor that failed midway may contain partial writes.
 
-Historical Gamma code and bytes stay frozen. The
+Gamma keeps its historical migration and runtime bytes. The
 [runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
 records Contracts sources, compiler settings, hashes and Receiver immutable offsets.
 
 ## 5. Focused verification commands
 
-Run on Gravity Dev. The live epoch tests record the Receiver hash inside
-`onBlockStart`. A history test uses H's first user transaction to record the
-task bytes, update time and default callback, then unwinds and replays H.
-Committed RPC tests check state before processing transactions.
+Run on Gravity Dev. Canonical pipe tests record the Receiver hash inside
+`onBlockStart` at the epoch boundary. On an ordinary activation block the first
+signed user transaction records the task count and default callback. Committed
+RPC tests check state before processing transactions.
 
 ```sh
 cargo test --locked -p reth-chainspec oracle_task_install
 cargo test --locked -p reth-evm-ethereum oracle_task_install
-cargo test --locked -p reth-stages oracle_task_install_staged_history
 export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld"
 unset GRETH_DISABLE_PIPE_EXECUTION
-cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump --test gravity_pipe oracle_task_install::oracle_task_install_canonical_pipe_epoch_boundary -- --exact --nocapture --test-threads=1
-cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump --test gravity_pipe oracle_task_install::oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_delta -- --exact --nocapture --test-threads=1
+for case in first_user_transaction epoch_boundary epoch_boundary_jumps_over_delta; do
+  cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump \
+    --test gravity_pipe "oracle_task_install::oracle_task_install_canonical_pipe_${case}" \
+    -- --exact --test-threads=1
+done
 ```
 
-Run canonical cases in separate processes
-(or nextest): the node harness initializes process-global `GLOBAL_CONFIG` once.
-Tests cover state preservation, rollback, H/H+1, epoch returns, replay and simulation
-boundaries. The empty-block Grevm test covers installation hooks/accounting, not
-parallel-versus-sequential transaction scheduling.
+Run each case in its own process because the node harness initializes
+`GLOBAL_CONFIG` once.
 
 ## 6. Integration
 

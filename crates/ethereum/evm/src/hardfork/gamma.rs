@@ -13,6 +13,7 @@
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
 use alloy_primitives::{address, b256, Address, Bytes, B256};
+use reth_chainspec::{EthChainSpec, GravityHardfork};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -65,6 +66,13 @@ const UPGRADES: [CodeUpgrade; 2] = [
         runtime: ORACLE_TASK_CONFIG_RUNTIME,
     },
 ];
+
+/// Delta replaces `NativeOracle` at block start. Gamma's block-end check must stop there.
+pub(crate) fn should_apply(spec: &impl EthChainSpec, timestamp: u64) -> bool {
+    let forks = spec.gravity_hardforks();
+    forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
+        !forks.is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
+}
 
 /// Apply the `Gamma` code-only migration to the current post-block state.
 ///

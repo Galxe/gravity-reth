@@ -204,10 +204,9 @@ impl ConfigureEvm for MockEvmConfig {
     fn parallel_executor<'a, DB: ParallelDatabase + 'a>(
         &self,
         db: DB,
-        parent_timestamp: u64,
     ) -> Box<dyn ParallelExecutor<Primitives = Self::Primitives, Error = BlockExecutionError> + 'a>
     {
-        self.inner.parallel_executor(db, parent_timestamp)
+        self.inner.parallel_executor(db)
     }
 }
 

@@ -362,7 +362,7 @@ where
         let is_chain_block = self.chain_block.is_some();
         let (mut evm, result) = self.inner.finish()?;
         // The Gamma migration runs after the Ethereum post-execution changes, like grevm's.
-        if is_chain_block && delta::run_gamma(chain_spec.as_ref(), timestamp) {
+        if is_chain_block && gamma::should_apply(chain_spec.as_ref(), timestamp) {
             gamma::apply_state_changes(&mut DbHardforkState(evm.db_mut()), number, timestamp)?;
         }
         Ok((evm, result))

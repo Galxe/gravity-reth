@@ -166,7 +166,6 @@ impl ConfigureEvm for CustomEvmConfig {
     fn parallel_executor<'a, DB: reth_ethereum::evm::primitives::ParallelDatabase + 'a>(
         &self,
         db: DB,
-        _parent_timestamp: u64,
     ) -> Box<
         dyn reth_ethereum::evm::primitives::parallel_execute::ParallelExecutor<
                 Primitives = Self::Primitives,

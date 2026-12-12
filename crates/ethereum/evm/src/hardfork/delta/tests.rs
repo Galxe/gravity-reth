@@ -425,8 +425,8 @@ fn oracle_task_install_rejects_unknown_or_premature_code() {
     insert_code(&mut db, NATIVE_ORACLE_ADDRESS, Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME));
     assert!(install(&mut db, &spec, env(T), T - 1).is_err());
     let scheduled = ChainSpec::from(spec.genesis.clone());
-    assert!(run_gamma(&scheduled, T - 1));
-    assert!(!run_gamma(&scheduled, T));
+    assert!(crate::hardfork::gamma::should_apply(&scheduled, T - 1));
+    assert!(!crate::hardfork::gamma::should_apply(&scheduled, T));
 }
 
 #[test]
@@ -605,7 +605,7 @@ fn oracle_task_install_grevm_empty_block_boundary() {
     let spec = spec();
     let config = EthEvmConfig::new(spec.clone());
     let mut executor = GrevmExecutor::new(spec.clone(), &config, seeded_db());
-    executor.history_parent_timestamp = Some(T - 1);
+    executor.apply_delta(&env(T), T - 1, 73).unwrap();
     let installed = executor.execute(&empty_block(73, T)).unwrap();
     let result = installed.result;
     assert!(result.receipts.is_empty());

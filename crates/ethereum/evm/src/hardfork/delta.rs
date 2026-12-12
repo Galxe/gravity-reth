@@ -118,13 +118,6 @@ pub(crate) fn activation_config(
     Ok(Some(config))
 }
 
-/// Preserve the original Gamma hook only until Delta replaces its runtime.
-pub(crate) fn run_gamma(spec: &impl EthChainSpec, timestamp: u64) -> bool {
-    let forks = spec.gravity_hardforks();
-    forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
-        !forks.is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
-}
-
 /// Writes use the current block's execution state. On any error the executor
 /// must discard the block and re-execute from the parent state.
 ///

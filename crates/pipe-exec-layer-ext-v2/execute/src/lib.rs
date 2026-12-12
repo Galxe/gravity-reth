@@ -683,7 +683,7 @@ impl<Storage: GravityStorage> Core<Storage> {
                 self.execute_ordered_block(ordered_block, &parent_header)
             }
             ReceivedBlock::HistoryBlock(recovered_block) => {
-                self.execute_history_block(*recovered_block, parent_header.timestamp)
+                self.execute_history_block(*recovered_block)
             }
         };
 
@@ -1447,13 +1447,9 @@ impl<Storage: GravityStorage> Core<Storage> {
     }
 
     /// Only used for testing.
-    fn execute_history_block(
-        &self,
-        block: RecoveredBlock<Block>,
-        parent_timestamp: u64,
-    ) -> ExecuteOrderedBlockResult {
+    fn execute_history_block(&self, block: RecoveredBlock<Block>) -> ExecuteOrderedBlockResult {
         let state = self.storage.get_state_view().unwrap();
-        let mut executor = self.evm_config.parallel_executor(state, parent_timestamp);
+        let mut executor = self.evm_config.parallel_executor(state);
         let outcome = executor.execute(&block).unwrap_or_else(|err| {
             serde_json::to_writer(
                 std::io::BufWriter::new(
