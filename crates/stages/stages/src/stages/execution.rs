@@ -793,6 +793,9 @@ mod tests {
             B256::from(hex!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"));
         let requests_hash =
             B256::from(hex!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        // Touch the same ordinary account in every block. A batch-wide
+        // revert would erase the first credit when unwinding only H and H+1.
+        let recipient = address!("000000000000000000000000000000000000abcd");
         let mut parent_hash = B256::ZERO;
         for (number, timestamp) in [(0, 98), (1, 99), (2, 103), (3, 104)] {
             let block = Block {
@@ -808,7 +811,18 @@ mod tests {
                     parent_beacon_block_root: Some(B256::ZERO),
                     ..Default::default()
                 },
-                body: Default::default(),
+                body: alloy_consensus::BlockBody {
+                    withdrawals: Some(
+                        serde_json::from_value(serde_json::json!([{
+                            "index": format!("0x{number:x}"),
+                            "validatorIndex": "0x1",
+                            "address": recipient,
+                            "amount": "0x1"
+                        }]))
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                },
             }
             .seal_slow();
             parent_hash = block.hash();
@@ -845,6 +859,10 @@ mod tests {
         provider.commit().unwrap();
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(3_000_000_000u64)
+        );
         assert_eq!(
             state.basic_account(&receiver).unwrap().unwrap().bytecode_hash,
             Some(receiver_hash)
@@ -892,6 +910,10 @@ mod tests {
 
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(1_000_000_000u64)
+        );
         assert!(state.basic_account(&receiver).unwrap().is_none());
         assert_eq!(
             state.basic_account(&native).unwrap().unwrap().bytecode_hash,
@@ -919,6 +941,10 @@ mod tests {
         provider.commit().unwrap();
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(3_000_000_000u64)
+        );
         assert_eq!(
             state.basic_account(&receiver).unwrap().unwrap().bytecode_hash,
             Some(receiver_hash)

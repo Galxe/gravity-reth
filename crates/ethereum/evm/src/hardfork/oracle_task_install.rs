@@ -63,11 +63,6 @@ sol! {
     function trustedSourceId() external view returns (uint256);
 }
 
-/// Validate before protocol or user transactions mutate the current state.
-pub fn validate_config<S: EthChainSpec + ?Sized>(spec: &S) -> Result<(), BlockExecutionError> {
-    oracle_task_install_config(spec).map(|_| ()).map_err(BlockExecutionError::msg)
-}
-
 /// Validate the configured Receiver runtime before starting the node.
 pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
     spec: &S,
@@ -94,40 +89,52 @@ pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
     check_code(db, BRIDGE_RECEIVER, config.receiver_code_hash)
 }
 
-/// Apply the crossing to the current post-block state, committing exactly once.
-///
-/// Calls use revm's fixed system-call gas budget, no normal transaction validation,
-/// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
-pub fn apply_state_changes_for_block<DB, S>(
+/// A crossing runs both migrations in one overlay, even on an epoch block.
+/// Otherwise only ordinary blocks run the historical idempotent Gamma step.
+pub(crate) fn apply_post_block<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
-    spec: &S,
+    installation: Option<&OracleTaskInstallConfig>,
     env: EvmEnv,
     parent_timestamp: Option<u64>,
     block_number: u64,
     execution_path: &'static str,
-) -> Result<(), BlockExecutionError>
-where
-    DB: Database + DatabaseCommit,
-    S: EthChainSpec + ?Sized,
-{
-    let Some(config) = oracle_task_install_config(spec).map_err(BlockExecutionError::msg)? else {
-        return Ok(())
-    };
+    run_gamma: bool,
+) -> Result<(), BlockExecutionError> {
     let timestamp: u64 = env.block_env.timestamp.saturating_to();
-    if timestamp < config.timestamp {
-        return Ok(())
+    if let Some(config) = installation.filter(|config| timestamp >= config.timestamp) {
+        let parent = parent_timestamp.ok_or_else(|| failure("missing parent timestamp"))?;
+        if parent < config.timestamp {
+            return install_at_crossing(db, config, env, block_number, execution_path)
+        }
     }
-    let parent = parent_timestamp.ok_or_else(|| failure("missing parent timestamp"))?;
-    if parent >= config.timestamp {
-        return Ok(())
+    if run_gamma {
+        super::gamma::apply_state_changes_for_block(
+            &mut super::common::DbHardforkState(db),
+            installation,
+            block_number,
+            timestamp,
+        )?;
     }
+    Ok(())
+}
+
+/// Calls use revm's fixed system-call gas budget, no normal transaction validation,
+/// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
+fn install_at_crossing<DB: Database + DatabaseCommit>(
+    db: &mut DB,
+    config: &OracleTaskInstallConfig,
+    env: EvmEnv,
+    block_number: u64,
+    execution_path: &'static str,
+) -> Result<(), BlockExecutionError> {
+    let timestamp: u64 = env.block_env.timestamp.saturating_to();
     let mut overlay = InstallationOverlay { base: db, changes: EvmState::default() };
     // An epoch block may be the first block to cross both fork timestamps.
     // Stage the prerequisite here so every installation path sees Gamma code,
     // and a later installation failure commits neither migration.
     super::gamma::apply_state_changes_for_block(
         &mut super::common::DbHardforkState(&mut overlay),
-        spec,
+        Some(config),
         block_number,
         timestamp,
     )?;
@@ -140,15 +147,15 @@ where
         return Err(failure("unexpected NativeOracle runtime hash"))
     }
     check_code(&mut overlay, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
-    let receiver_installed = ensure_receiver(&mut overlay, &config)?;
+    let receiver_installed = ensure_receiver(&mut overlay, config)?;
     if query(&mut overlay, &env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
         query(&mut overlay, &env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
     {
         return Err(failure("Receiver trust does not match installation inputs"))
     }
 
-    let before = configuration(&mut overlay, &env, &config)?;
-    let matching = before.matches(&config, timestamp);
+    let before = configuration(&mut overlay, &env, config)?;
+    let matching = before.matches(config, timestamp);
     if upgraded && matching && !receiver_installed {
         tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
             action = "idempotent", execution_path, "oracle_task_install_applied");
@@ -184,10 +191,10 @@ where
             setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
         )?;
     }
-    let after = configuration(&mut overlay, &env, &config)?;
+    let after = configuration(&mut overlay, &env, config)?;
     check_code(&mut overlay, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
     let expected_updated_at = if matching { before.updated_at } else { timestamp };
-    if !after.matches(&config, timestamp) ||
+    if !after.matches(config, timestamp) ||
         after.updated_at != expected_updated_at ||
         after.other_source_types() != before.other_source_types()
     {
