@@ -1,94 +1,72 @@
-# Delta hardfork for the Testnet Bridge
+# Delta installs the Testnet Bridge
 
-This is the Reth implementation record for [Issue #131](https://github.com/Galxe/mono-grav/issues/131).
-[Mono's upgrade and reproduction guide](https://github.com/Galxe/mono-grav/blob/codex/issue131-oracle-install-e2e/docs/changelogs/2026-10-15-oracle-install-missing-receiver.md)
-owns the cross-repository plan, complete E2E results, binary provenance and rerun procedure.
+[Issue #131](https://github.com/Galxe/mono-grav/issues/131) covers the missing Bridge
+on Gravity Testnet (`7771625`). The [Gamma roadmap](https://github.com/Galxe/mono-grav/issues/161)
+tracks rollout. [Mainnet #145](https://github.com/Galxe/mono-grav/issues/145) will
+upgrade its contracts separately, preserving existing configuration and history.
 
-## 1. Background
+## Activation
 
-The target testnet needs an Oracle Task and a Receiver that is not yet deployed.
-It also needs the NativeOracle callback-continuation fix from Contracts #119.
-Reth installs these together at one timestamp boundary.
+H is the first block with `parent.timestamp < T <= block.timestamp`. H−1 retains
+historical Gamma. The ordered block pipe applies Delta just after Alpha, before
+`onBlockStart`, DKG, JWK, epoch reconfiguration and user transactions. These
+operations see the installed contracts in H, including when the epoch changes.
 
-## 2. Behavior
+The SDK feeds offline catch-up through the same ordered block pipe. Committed
+RPC replay uses the same crossing. Simulation skips the migration. Manual sync
+across Delta through the native Reth execution stage and ExEx backfill are
+outside this rollout. From H onward Gamma's block-end hook stays inactive.
 
-On chain `7771625`, H is the first block with `parent.timestamp < T <= block.timestamp`.
-H−1 retains the original Gamma state. At the start of H, before metadata
-(`onBlockStart`), DKG, JWK, epoch reconfiguration and user transactions, Delta
+## Configuration and recovery
 
-1. Installs the fixed-address `GBridgeReceiver`, with the configured Sender/source ID.
-2. Replaces NativeOracle with the Contracts #119 runtime.
-3. Calls `OracleTaskConfig.setTask(0, sourceId, taskName, taskConfig)`.
-4. Calls `NativeOracle.setDefaultCallback(0, receiver)`.
+Upgrade all four validators with matching binaries and genesis configuration
+before T. The existing `config.oracleTaskInstallTime` is an integer Unix timestamp
+after genesis and `gammaTime`. The `config.oracleTaskInstall` object has five fields.
 
-Receiver rejection or mint failure still reverts the callback. The new NativeOracle
-reports that failure and advances delivery progress; malformed successful callback
-returns and outer-transaction failures can still revert. Installation itself creates
-no mint, body transaction, receipt, fee debit, caller nonce increment or header-gas charge.
-
-## 3. Configuration and state policy
-
-Genesis `config` contains `oracleTaskInstallTime` and an `oracleTaskInstall` object:
-
-| Field | Value |
+| Field | Required value |
 | --- | --- |
-| `oracleTaskInstallTime` | Integer Unix seconds, after genesis and `gammaTime` |
 | `sourceId` | Nonzero `0x` source ID that fits in u64 |
 | `taskName` | Nonzero `0x` bytes32 |
 | `taskConfig` | `0x` bytes, length 1–4096 |
 | `receiverCodeHash` | Exact nonzero runtime hash including Receiver immutables |
 | `trustedBridge` | Nonzero Sender address |
 
-The object accepts exactly those five fields. Omitting both keys disables
-installation. SDK startup rejects malformed explicit inputs. Other chains
-ignore them. Freeze public-network values before release.
+Omitting both installation keys disables Delta. Other networks ignore them.
+[SDK #862](https://github.com/Galxe/gravity-sdk/pull/862) rejects malformed input
+or a Receiver hash inconsistent with the source ID and Sender at startup.
+On recovery it reads the execution header and account state in one snapshot.
+Before T a valid checkpoint can catch up normally. At or after T all three
+contract runtimes must match. A missed installation requires restoring a valid
+checkpoint or replaying from before T. Ordinary blocks never install late or
+overwrite subsequent governance edits to the task or callback.
 
-Gamma must already have executed before the scheduled upgrade. The two Oracle runtimes must be the
-historical Gamma pair. Source type 0 must be empty, with no default callback or
-override for this source. The Receiver address may be prefunded but must have no
-code or nonce. With Gamma code, Delta rejects existing or partial Bridge configuration. Other source types,
-balances, Oracle progress and history survive the transition.
+## Installation
 
-## 4. Implementation
+1. Require the historical Gamma Oracle runtimes and an empty `getSourceIds(0)`
+   across all Bridge sources. Require both `getDefaultCallback(0)` and
+   `getCallback(0, sourceId)` to be zero. With an empty default, the latter
+   detects a source override directly through the contract ABI.
+2. Install the fixed-address Receiver on an unused account with no code or
+   nonce. Preserve prefunding. Read back the trusted Sender and source ID.
+3. Replace NativeOracle with the [Contracts #119](https://github.com/Galxe/gravity_chain_core_contracts/pull/119)
+   runtime. Use GOVERNANCE system calls for `setTask` and `setDefaultCallback`.
+   Verify the three runtimes, task bytes, actual block timestamp and default callback.
+   The [runtime manifest](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
+   records contract revisions, compiler settings, hashes and immutable offsets.
 
-`ChainSpec::from` and `ChainSpecBuilder` register `GravityHardfork::Delta`
-from the Testnet timestamp. Startup, recovery and the crossing block read the
-Bridge parameters from `genesis()`. Ordinary blocks only consult the fork
-schedule. Historical Gamma keeps its original block-end behavior up to H−1.
+These calls use the current block state. They add no body transaction, receipt,
+fee debit, caller nonce increment or header gas. Discard a failed block or RPC
+request and retry from the parent. Begin Bridge delivery after installation.
+A reverting Receiver callback reports failure and delivery can continue.
+Malformed successful returns and failures of the outer transaction can still revert.
 
-### Activation and replay
+## Verification on Gravity Dev
 
-- The live pipe applies Delta alongside Alpha before processing system transactions.
-  An epoch change can return early with the installed state intact.
-- SDK restart and catch-up feed ordered blocks through the same pipe. At
-  startup, storage recovery aligns checkpoints to the recovered height.
-- Committed RPC replay uses the same crossing in `apply_activation_changes`.
-  Simulation skips it. Running the native Reth execution stage across Delta
-  manually or using ExEx backfill is outside this rollout.
-
-Upgrade all four validators with matching configuration before T. The SDK checks
-the three expected runtimes on recovery at or past T. Restore a valid checkpoint
-or replay from before T on mismatch. There is no late installation. Subsequent
-governance changes to mutable task and callback storage remain in effect.
-
-### Failure boundary
-
-Both Solidity setters read and write the current block state. Verify Receiver
-bindings, all three runtimes, task bytes, actual block timestamp and callback
-before processing transactions. Failure discards the live executor before write-back
-or the request-local RPC state. Retry from the
-parent. An executor that failed midway may contain partial writes.
-
-Gamma keeps its historical migration and runtime bytes. The
-[runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
-records Contracts sources, compiler settings, hashes and Receiver immutable offsets.
-
-## 5. Focused verification commands
-
-Run on Gravity Dev. Canonical pipe tests record the Receiver hash inside
-`onBlockStart` at the epoch boundary. On an ordinary activation block the first
-signed user transaction records the task count and default callback. Committed
-RPC tests check state before processing transactions.
+The pipe tests observe the Receiver from inside `onBlockStart`. The first signed
+user transaction of a normal H records the task count and default callback.
+Run the three cases separately because each starts a node with process-global
+configuration. SDK parser checks and the [four-validator acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
+cover startup rejection, restart and catch-up with the original database.
 
 ```sh
 cargo test --locked -p reth-chainspec oracle_task_install
@@ -101,17 +79,3 @@ for case in first_user_transaction epoch_boundary epoch_boundary_jumps_over_delt
     -- --exact --test-threads=1
 done
 ```
-
-Run each case in its own process because the node harness initializes
-`GLOBAL_CONFIG` once.
-
-## 6. Integration
-
-[SDK #862](https://github.com/Galxe/gravity-sdk/pull/862) pins the v1.10 Reth
-implementation and retains the release revision of Gravity Aptos. The
-[Gravity DEV acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
-cover callback continuation and installation with original-database replay.
-[Roadmap #161](https://github.com/Galxe/mono-grav/issues/161) tracks public
-activation. [Mainnet #145](https://github.com/Galxe/mono-grav/issues/145) upgrades
-to the final corrected contracts in one step and preserves the existing Receiver,
-Task, callback, nonce and history. Delta is Testnet-only.

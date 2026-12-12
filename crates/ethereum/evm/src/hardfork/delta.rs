@@ -5,10 +5,10 @@ use super::gamma::{
     NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
     ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH,
 };
-use alloc::{format, vec::Vec};
+use alloc::format;
 use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
-use alloy_sol_types::{sol, SolCall, SolValue};
+use alloy_sol_types::{sol, SolCall};
 use reth_chainspec::{
     delta_config, DeltaConfig, EthChainSpec, GravityHardfork, LONGEVITY_TESTNET_CHAIN_ID,
 };
@@ -51,12 +51,11 @@ fn bridge_receiver_runtime(source_id: U256, trusted_bridge: Address) -> Bytes {
 
 sol! {
     struct OracleTask { bytes config; uint64 updatedAt; }
-    function getSourceTypes() external view returns (uint32[]);
     function getSourceIds(uint32 sourceType) external view returns (uint256[]);
-    function getTaskNames(uint32 sourceType, uint256 sourceId) external view returns (bytes32[]);
     function getTask(uint32 sourceType, uint256 sourceId, bytes32 taskName) external view returns (OracleTask);
     function setTask(uint32 sourceType, uint256 sourceId, bytes32 taskName, bytes config) external;
     function getDefaultCallback(uint32 sourceType) external view returns (address);
+    function getCallback(uint32 sourceType, uint256 sourceId) external view returns (address);
     function setDefaultCallback(uint32 sourceType, address callback) external;
     function trustedBridge() external view returns (address);
     function trustedSourceId() external view returns (uint256);
@@ -133,8 +132,18 @@ pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     let timestamp: u64 = env.block_env.timestamp.saturating_to();
     let native = check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH)?;
     check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
-    let before = configuration(db, env, config)?;
-    if !before.is_empty() {
+    // Check all Bridge sources. With a zero default, getCallback exposes any source override.
+    if !query(db, env, ORACLE_TASK_CONFIG_ADDRESS, getSourceIdsCall { sourceType: 0 })?.is_empty() ||
+        !query(db, env, NATIVE_ORACLE_ADDRESS, getDefaultCallbackCall { sourceType: 0 })?
+            .is_zero() ||
+        !query(
+            db,
+            env,
+            NATIVE_ORACLE_ADDRESS,
+            getCallbackCall { sourceType: 0, sourceId: config.source_id },
+        )?
+        .is_zero()
+    {
         return Err(failure("expected empty Testnet Bridge configuration"))
     }
     install_receiver(db, config)?;
@@ -168,10 +177,17 @@ pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
         NATIVE_ORACLE_ADDRESS,
         setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
     )?;
-    let after = configuration(db, env, config)?;
     check_installed_code(db, config)?;
-    if !after.matches(config, timestamp) ||
-        after.other_source_types().ne(before.other_source_types())
+    let task = query(
+        db,
+        env,
+        ORACLE_TASK_CONFIG_ADDRESS,
+        getTaskCall { sourceType: 0, sourceId: config.source_id, taskName: config.task_name },
+    )?;
+    if task.config != config.task_config ||
+        task.updatedAt != timestamp ||
+        query(db, env, NATIVE_ORACLE_ADDRESS, getDefaultCallbackCall { sourceType: 0 })? !=
+            BRIDGE_RECEIVER
     {
         return Err(failure("installation postconditions failed"))
     }
@@ -279,78 +295,6 @@ fn mutate<DB: alloy_evm::Database + DatabaseCommit, C: SolCall>(
     let (_, state) = system_call(db, env, address, call)?;
     db.commit(state);
     Ok(())
-}
-
-struct Configuration {
-    source_types: Vec<u32>,
-    source_ids: Vec<U256>,
-    names: Vec<B256>,
-    config: Bytes,
-    updated_at: u64,
-    default_callback: Address,
-    specialized_callback: U256,
-}
-
-impl Configuration {
-    fn other_source_types(&self) -> impl Iterator<Item = u32> + '_ {
-        self.source_types.iter().copied().filter(|source| *source != 0)
-    }
-    fn is_empty(&self) -> bool {
-        !self.source_types.contains(&0) &&
-            self.source_ids.is_empty() &&
-            self.names.is_empty() &&
-            self.config.is_empty() &&
-            self.updated_at == 0 &&
-            self.default_callback.is_zero() &&
-            self.specialized_callback.is_zero()
-    }
-    fn matches(&self, expected: &DeltaConfig, timestamp: u64) -> bool {
-        self.source_types.iter().filter(|source| **source == 0).count() == 1 &&
-            self.source_ids == [expected.source_id] &&
-            self.names == [expected.task_name] &&
-            self.config == expected.task_config &&
-            self.updated_at == timestamp &&
-            self.default_callback == BRIDGE_RECEIVER &&
-            self.specialized_callback.is_zero()
-    }
-}
-
-fn configuration<DB: alloy_evm::Database>(
-    db: &mut DB,
-    env: &EvmEnv,
-    config: &DeltaConfig,
-) -> Result<Configuration, BlockExecutionError> {
-    let task = query(
-        db,
-        env,
-        ORACLE_TASK_CONFIG_ADDRESS,
-        getTaskCall { sourceType: 0, sourceId: config.source_id, taskName: config.task_name },
-    )?;
-    // Frozen Gamma layout: NativeOracle._callbacks is mapping slot 3.
-    // getCallback resolves specialized OR default, so it cannot detect a redundant override.
-    let outer = keccak256((U256::ZERO, U256::from(3)).abi_encode());
-    let slot = U256::from_be_bytes(keccak256((config.source_id, outer).abi_encode()).0);
-    Ok(Configuration {
-        source_types: query(db, env, ORACLE_TASK_CONFIG_ADDRESS, getSourceTypesCall {})?,
-        source_ids: query(db, env, ORACLE_TASK_CONFIG_ADDRESS, getSourceIdsCall { sourceType: 0 })?,
-        names: query(
-            db,
-            env,
-            ORACLE_TASK_CONFIG_ADDRESS,
-            getTaskNamesCall { sourceType: 0, sourceId: config.source_id },
-        )?,
-        config: task.config,
-        updated_at: task.updatedAt,
-        default_callback: query(
-            db,
-            env,
-            NATIVE_ORACLE_ADDRESS,
-            getDefaultCallbackCall { sourceType: 0 },
-        )?,
-        specialized_callback: db
-            .storage(NATIVE_ORACLE_ADDRESS, slot)
-            .map_err(BlockExecutionError::other)?,
-    })
 }
 
 #[cfg(test)]

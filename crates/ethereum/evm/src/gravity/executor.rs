@@ -468,8 +468,11 @@ mod oracle_task_install_tests {
     }
 
     fn assert_rpc_installation(epoch: bool) {
+        let chain_spec = spec();
+        assert!(gamma::should_apply(chain_spec.as_ref(), 99));
+        assert!(!gamma::should_apply(chain_spec.as_ref(), 100));
         let factory = GravityBlockExecutorFactory::new(
-            spec(),
+            chain_spec,
             Arc::new(Reader { reads: Default::default(), epoch, parent: Some(99) }),
         );
         let evm = factory.evm_factory().create_evm(seeded_db(), env(100));

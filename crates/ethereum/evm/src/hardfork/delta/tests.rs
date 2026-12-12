@@ -1,7 +1,8 @@
 use super::*;
 use crate::{parallel_execute::GrevmExecutor, EthEvmConfig};
 use alloy_genesis::Genesis;
-use reth_chainspec::{Chain, ChainSpec, ChainSpecBuilder, MAINNET};
+use alloy_sol_types::SolValue;
+use reth_chainspec::ChainSpec;
 use reth_evm::parallel_execute::ParallelExecutor;
 use revm::{
     context::CfgEnv,
@@ -12,6 +13,8 @@ use revm::{
 use std::{io, sync::Arc};
 
 sol! {
+    function getSourceTypes() external view returns (uint32[]);
+    function setCallback(uint32 sourceType, uint256 sourceId, address callback) external;
     struct SourceProgress { uint128 latestNonce; uint128 latestPosition; }
     struct DataRecord { uint64 recordedAt; uint256 blockNumber; bytes data; }
     function getSourceProgress(uint32 sourceType, uint256 sourceId) external view returns (SourceProgress);
@@ -90,15 +93,10 @@ pub(crate) fn spec() -> Arc<ChainSpec> {
         "taskConfig":"0x616263", "receiverCodeHash":format!("{:#x}", keccak256(receiver_code())),
         "trustedBridge":format!("{BRIDGE:#x}")
     }));
-    Arc::new(
-        ChainSpecBuilder::from(&*MAINNET)
-            .chain(Chain::from(LONGEVITY_TESTNET_CHAIN_ID))
-            .genesis(genesis)
-            .shanghai_activated()
-            .cancun_activated()
-            .prague_activated()
-            .build(),
-    )
+    genesis.config.shanghai_time = Some(0);
+    genesis.config.cancun_time = Some(0);
+    genesis.config.prague_time = Some(0);
+    Arc::new(ChainSpec::from(genesis))
 }
 
 pub(crate) fn env(timestamp: u64) -> EvmEnv {
@@ -172,10 +170,33 @@ fn oracle_task_install_rejects_same_block_gamma_before_any_writes() {
     assert_eq!(db.basic(ORACLE_TASK_CONFIG_ADDRESS).unwrap(), tasks);
 }
 
-fn snapshot(db: &mut DB) -> Configuration {
-    let spec = spec();
-    let config = &delta_config(&spec).unwrap().unwrap();
-    configuration(db, &env(T), config).unwrap()
+fn bridge_task(db: &mut impl alloy_evm::Database) -> OracleTask {
+    query(
+        db,
+        &env(T),
+        ORACLE_TASK_CONFIG_ADDRESS,
+        getTaskCall { sourceType: 0, sourceId: U256::from(123), taskName: B256::repeat_byte(1) },
+    )
+    .unwrap()
+}
+
+fn default_callback(db: &mut impl alloy_evm::Database) -> Address {
+    query(db, &env(T), NATIVE_ORACLE_ADDRESS, getDefaultCallbackCall { sourceType: 0 }).unwrap()
+}
+
+fn bridge_callback(db: &mut DB) -> Address {
+    let call = getCallbackCall { sourceType: 0, sourceId: U256::from(123) };
+    query(db, &env(T), NATIVE_ORACLE_ADDRESS, call).unwrap()
+}
+
+fn assert_empty(db: &mut DB) {
+    assert!(query(db, &env(T), ORACLE_TASK_CONFIG_ADDRESS, getSourceIdsCall { sourceType: 0 })
+        .unwrap()
+        .is_empty());
+    assert!(default_callback(db).is_zero());
+    let task = bridge_task(db);
+    assert!(task.config.is_empty());
+    assert_eq!(task.updatedAt, 0);
 }
 
 pub(crate) fn assert_installed(db: &mut DB, timestamp: u64) {
@@ -184,14 +205,11 @@ pub(crate) fn assert_installed(db: &mut DB, timestamp: u64) {
         db.basic(NATIVE_ORACLE_ADDRESS).unwrap().unwrap().code_hash,
         NATIVE_ORACLE_CALLBACK_CODE_HASH
     );
-    let spec = spec();
-    let config = &delta_config(&spec).unwrap().unwrap();
-    let state = snapshot(db);
-    assert!(state.matches(config, timestamp));
-    assert_eq!(state.updated_at, timestamp);
-    assert_eq!(state.source_ids, vec![U256::from(123)]);
-    assert_eq!(state.names, vec![B256::repeat_byte(1)]);
-    assert_eq!(state.config.as_ref(), b"abc");
+    let task = bridge_task(db);
+    assert_eq!(task.updatedAt, timestamp);
+    assert_eq!(task.config.as_ref(), b"abc");
+    assert_eq!(default_callback(db), BRIDGE_RECEIVER);
+    assert_eq!(bridge_callback(db), BRIDGE_RECEIVER);
 }
 
 #[test]
@@ -232,7 +250,7 @@ fn oracle_task_install_rejects_a_predeployed_receiver() {
     let receiver = db.basic(BRIDGE_RECEIVER).unwrap();
     assert!(install(&mut db, &spec(), env(T), T - 1).is_err());
     assert_eq!(db.basic(BRIDGE_RECEIVER).unwrap(), receiver);
-    assert!(snapshot(&mut db).is_empty());
+    assert_empty(&mut db);
 }
 
 #[test]
@@ -247,13 +265,13 @@ fn oracle_task_install_rejects_conflicting_receiver_nonce_or_code() {
         db.basic(NATIVE_ORACLE_ADDRESS).unwrap().unwrap().code_hash,
         NATIVE_ORACLE_POST_FORK_CODE_HASH
     );
-    assert!(snapshot(&mut db).is_empty());
+    assert_empty(&mut db);
     let mut db = seeded_db();
     insert_code(&mut db, BRIDGE_RECEIVER, Bytes::from_static(&[0]));
     let before = db.basic(BRIDGE_RECEIVER).unwrap();
     assert!(install(&mut db, &spec, env(T), T - 1).is_err());
     assert_eq!(db.basic(BRIDGE_RECEIVER).unwrap(), before);
-    assert!(snapshot(&mut db).is_empty());
+    assert_empty(&mut db);
 }
 
 #[test]
@@ -306,10 +324,11 @@ fn oracle_task_install_actual_setters_discovery_and_caller_preservation() {
     )
     .unwrap();
     install(&mut db, &spec, env(T + 3), T - 1).unwrap();
-    let config = &delta_config(&spec).unwrap().unwrap();
-    let installed = snapshot(&mut db);
-    assert!(installed.matches(config, T + 3));
-    assert_eq!(installed.updated_at, T + 3);
+    assert_installed(&mut db, T + 3);
+    assert_eq!(
+        query(&mut db, &env(T + 3), ORACLE_TASK_CONFIG_ADDRESS, getSourceTypesCall {}).unwrap(),
+        vec![1, 0]
+    );
     assert_eq!(db.basic(GOVERNANCE).unwrap(), caller);
     assert_eq!(db.basic(COINBASE).unwrap(), coinbase);
     let native = db.basic(NATIVE_ORACLE_ADDRESS).unwrap().unwrap();
@@ -385,10 +404,10 @@ fn oracle_task_install_keeps_later_governance_edits_on_execution_and_recovery() 
     .unwrap();
     install(&mut db, &spec, env(T + 10), T + 9).unwrap();
     validate_recovered_runtime(&mut db, &spec, T + 10).unwrap();
-    let edited = snapshot(&mut db);
+    let edited = bridge_task(&mut db);
     assert_eq!(edited.config.as_ref(), b"edited");
-    assert_eq!(edited.default_callback, GOVERNANCE);
-    assert_eq!(edited.updated_at, T + 9);
+    assert_eq!(default_callback(&mut db), GOVERNANCE);
+    assert_eq!(edited.updatedAt, T + 9);
 }
 
 #[test]
@@ -397,12 +416,12 @@ fn oracle_task_install_only_on_timestamp_crossing() {
     for first in [T, T + 5] {
         let mut db = seeded_db();
         install(&mut db, &spec, env(T - 1), T - 2).unwrap();
-        assert!(snapshot(&mut db).is_empty());
+        assert_empty(&mut db);
         assert!(db.basic(BRIDGE_RECEIVER).unwrap().is_none());
 
         // A missed fork must never install late, even with the old code.
         install(&mut db, &spec, env(T + 5), T).unwrap();
-        assert!(snapshot(&mut db).is_empty());
+        assert_empty(&mut db);
         assert!(db.basic(BRIDGE_RECEIVER).unwrap().is_none());
 
         install(&mut db, &spec, env(first), T - 1).unwrap();
@@ -424,9 +443,6 @@ fn oracle_task_install_rejects_unknown_or_premature_code() {
     let mut db = seeded_db();
     insert_code(&mut db, NATIVE_ORACLE_ADDRESS, Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME));
     assert!(install(&mut db, &spec, env(T), T - 1).is_err());
-    let scheduled = ChainSpec::from(spec.genesis.clone());
-    assert!(crate::hardfork::gamma::should_apply(&scheduled, T - 1));
-    assert!(!crate::hardfork::gamma::should_apply(&scheduled, T));
 }
 
 #[test]
@@ -447,16 +463,17 @@ fn oracle_task_install_rejects_existing_task_or_specialized_callback() {
     )
     .unwrap();
     assert!(install(&mut db, &spec, env(T), T - 1).is_err());
-    assert!(snapshot(&mut db).default_callback.is_zero());
+    assert!(default_callback(&mut db).is_zero());
     let mut db = seeded_db();
-    let outer = keccak256((U256::ZERO, U256::from(3)).abi_encode());
-    let slot = U256::from_be_bytes(keccak256((config.source_id, outer).abi_encode()).0);
-    db.insert_account_storage(
+    mutate(
+        &mut db,
+        &env(T - 1),
         NATIVE_ORACLE_ADDRESS,
-        slot,
-        U256::from_be_slice(BRIDGE_RECEIVER.as_slice()),
+        setCallbackCall { sourceType: 0, sourceId: config.source_id, callback: GOVERNANCE },
     )
     .unwrap();
+    assert!(default_callback(&mut db).is_zero());
+    assert_eq!(bridge_callback(&mut db), GOVERNANCE);
     assert!(install(&mut db, &spec, env(T + 1), T - 1).is_err());
 }
 
@@ -477,7 +494,7 @@ fn oracle_task_install_other_bridge_source_and_receiver_code_or_trust_reject() {
     )
     .unwrap();
     assert!(install(&mut db, &spec, env(T), T - 1).is_err());
-    assert!(snapshot(&mut db).default_callback.is_zero());
+    assert!(default_callback(&mut db).is_zero());
     for (key, value) in [
         ("sourceId", serde_json::json!("0x7c")),
         ("trustedBridge", serde_json::json!("0x0000000000000000000000000000000000009999")),
@@ -496,7 +513,7 @@ fn oracle_task_install_other_bridge_source_and_receiver_code_or_trust_reject() {
         let mut db = seeded_db();
         assert!(install(&mut db, &wrong, env(T), T - 1).is_err(), "{key}");
         assert!(db.basic(BRIDGE_RECEIVER).unwrap().is_none());
-        assert!(snapshot(&mut db).is_empty());
+        assert_empty(&mut db);
     }
 }
 
@@ -549,7 +566,6 @@ fn oracle_task_install_reads_current_grevm_cache() {
 #[derive(Debug)]
 struct FailSecondSetter<'a> {
     inner: CacheDB<&'a DB>,
-    default_reads: usize,
 }
 impl Database for FailSecondSetter<'_> {
     type Error = alloy_evm::ErasedError;
@@ -561,13 +577,17 @@ impl Database for FailSecondSetter<'_> {
     }
     fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
         let default = U256::from_be_bytes(keccak256((U256::ZERO, U256::from(2)).abi_encode()).0);
-        if address == NATIVE_ORACLE_ADDRESS && index == default {
-            self.default_reads += 1;
-            if self.default_reads == 2 {
-                return Err(alloy_evm::ErasedError::new(io::Error::other(
-                    "second setter injected storage failure",
-                )))
-            }
+        // Fail when the new NativeOracle first touches the default slot, after setTask.
+        if address == NATIVE_ORACLE_ADDRESS &&
+            index == default &&
+            self.inner
+                .basic(address)
+                .unwrap()
+                .is_some_and(|a| a.code_hash == NATIVE_ORACLE_CALLBACK_CODE_HASH)
+        {
+            return Err(alloy_evm::ErasedError::new(io::Error::other(
+                "second setter injected storage failure",
+            )))
         }
         Ok(self.inner.storage(address, index).unwrap())
     }
@@ -585,16 +605,15 @@ impl DatabaseCommit for FailSecondSetter<'_> {
 fn oracle_task_install_discards_failed_block_and_replays_from_parent() {
     let spec = spec();
     let mut parent = seeded_db();
-    let mut block = FailSecondSetter { inner: CacheDB::new(&parent), default_reads: 0 };
+    let mut block = FailSecondSetter { inner: CacheDB::new(&parent) };
     let error = install(&mut block, &spec, env(T), T - 1).unwrap_err();
     assert!(error.to_string().contains("second setter injected"), "{error}");
     let config = &delta_config(&spec).unwrap().unwrap();
-    let partial = configuration(&mut block.inner, &env(T), config).unwrap();
-    assert_eq!(partial.config, config.task_config);
-    assert_eq!(partial.default_callback, Address::ZERO);
+    assert_eq!(bridge_task(&mut block.inner).config, config.task_config);
+    assert_eq!(default_callback(&mut block.inner), Address::ZERO);
     drop(block);
 
-    assert!(snapshot(&mut parent).is_empty());
+    assert_empty(&mut parent);
     assert!(parent.basic(BRIDGE_RECEIVER).unwrap().is_none());
     install(&mut parent, &spec, env(T), T - 1).unwrap();
     assert_installed(&mut parent, T);
