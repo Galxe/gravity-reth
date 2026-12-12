@@ -54,10 +54,13 @@ hardfork!(
         /// Activation is timestamp-based via genesis `testnetOwnerFixV2Time`.
         /// Same Longevity `chain_id` gate and fail-closed parse rules as v1.
         TestnetOwnerFixV2,
+        /// Testnet Bridge installation at the start of the first block crossing
+        /// the configured `oracleTaskInstallTime` after Gamma.
+        Delta,
     }
 );
 
-/// Longevity Testnet chain id. Gates `TestnetOwnerFix` / `TestnetOwnerFixV2`.
+/// Longevity Testnet chain id. Gates Delta and both owner fixes.
 pub const LONGEVITY_TESTNET_CHAIN_ID: u64 = 7_771_625;
 
 /// Canonical sender address of every Gravity protocol-injected system transaction

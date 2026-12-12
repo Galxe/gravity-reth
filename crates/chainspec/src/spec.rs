@@ -139,7 +139,6 @@ pub static MAINNET: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (mainnet::MAINNET_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
         gravity_hardforks: ChainHardforks::default(),
-        delta: Ok(None),
         gravity_min_base_fee: None,
         gravity_min_base_fee_activation_block: 0,
     };
@@ -178,7 +177,6 @@ pub static SEPOLIA: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (sepolia::SEPOLIA_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
         gravity_hardforks: ChainHardforks::default(),
-        delta: Ok(None),
         gravity_min_base_fee: None,
         gravity_min_base_fee_activation_block: 0,
     };
@@ -212,7 +210,6 @@ pub static HOLESKY: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (holesky::HOLESKY_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
         gravity_hardforks: ChainHardforks::default(),
-        delta: Ok(None),
         gravity_min_base_fee: None,
         gravity_min_base_fee_activation_block: 0,
     };
@@ -248,7 +245,6 @@ pub static HOODI: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (hoodi::HOODI_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
         gravity_hardforks: ChainHardforks::default(),
-        delta: Ok(None),
         gravity_min_base_fee: None,
         gravity_min_base_fee_activation_block: 0,
     };
@@ -462,10 +458,6 @@ pub struct ChainSpec<H: BlockHeader = Header> {
     /// Gravity-specific hardforks and their activation conditions.
     pub gravity_hardforks: ChainHardforks,
 
-    /// Parse Delta once alongside the Gravity schedule. Keep errors for the
-    /// startup check because genesis conversion itself is infallible.
-    pub delta: Result<Option<crate::DeltaConfig>, String>,
-
     /// Gravity protocol minimum base fee floor (in wei) applicable to the **latest**
     /// segment of this branch's fee schedule. When `Some`, the chainspec is treated as
     /// Gravity and the floor schedule encoded in
@@ -498,7 +490,6 @@ impl<H: BlockHeader> Default for ChainSpec<H> {
             prune_delete_limit: MAINNET_PRUNE_DELETE_LIMIT,
             blob_params: Default::default(),
             gravity_hardforks: Default::default(),
-            delta: Ok(None),
             gravity_min_base_fee: None,
             gravity_min_base_fee_activation_block: 0,
         }
@@ -506,6 +497,22 @@ impl<H: BlockHeader> Default for ChainSpec<H> {
 }
 
 impl ChainSpec {
+    // Only the activation time belongs in the schedule. The SDK validates the
+    // complete installation inputs at startup, including malformed timestamps.
+    fn with_delta_fork(mut self) -> Self {
+        if self.chain.id() == crate::LONGEVITY_TESTNET_CHAIN_ID &&
+            let Some(time) = self
+                .genesis
+                .config
+                .extra_fields
+                .get("oracleTaskInstallTime")
+                .and_then(serde_json::Value::as_u64)
+        {
+            self.gravity_hardforks.insert(GravityHardfork::Delta, ForkCondition::Timestamp(time));
+        }
+        self
+    }
+
     /// Converts the given [`Genesis`] into a [`ChainSpec`].
     pub fn from_genesis(genesis: Genesis) -> Self {
         genesis.into()
@@ -850,7 +857,6 @@ impl<H: BlockHeader> ChainSpec<H> {
             prune_delete_limit,
             blob_params,
             gravity_hardforks,
-            delta,
             gravity_min_base_fee,
             gravity_min_base_fee_activation_block,
         } = self;
@@ -865,7 +871,6 @@ impl<H: BlockHeader> ChainSpec<H> {
             prune_delete_limit,
             blob_params,
             gravity_hardforks,
-            delta,
             gravity_min_base_fee,
             gravity_min_base_fee_activation_block,
         }
@@ -1027,7 +1032,6 @@ impl From<Genesis> for ChainSpec {
             ));
         }
         let gravity_hardforks = ChainHardforks::new(gravity_hardforks);
-        let delta = crate::delta::parse(genesis.config.chain_id, &genesis);
 
         // This is intentionally optional: Gravity chains enable the fee floor through genesis,
         // while its absence preserves upstream EIP-1559 semantics for Reth tests and history sync.
@@ -1048,11 +1052,11 @@ impl From<Genesis> for ChainSpec {
             deposit_contract,
             blob_params,
             gravity_hardforks,
-            delta,
             gravity_min_base_fee,
             gravity_min_base_fee_activation_block,
             ..Default::default()
         }
+        .with_delta_fork()
     }
 }
 
@@ -1341,10 +1345,8 @@ impl ChainSpecBuilder {
             })
         };
         let genesis = self.genesis.expect("The genesis is required");
-        let chain = self.chain.expect("The chain is required");
         ChainSpec {
-            chain,
-            delta: crate::delta::parse(chain.id(), &genesis),
+            chain: self.chain.expect("The chain is required"),
             genesis_header: SealedHeader::new_unhashed(make_genesis_header(
                 &genesis,
                 &self.hardforks,
@@ -1355,6 +1357,7 @@ impl ChainSpecBuilder {
             deposit_contract: None,
             ..Default::default()
         }
+        .with_delta_fork()
     }
 }
 

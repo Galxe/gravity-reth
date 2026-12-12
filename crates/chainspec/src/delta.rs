@@ -1,9 +1,8 @@
 //! Delta installs the Testnet Bridge after Gamma. The genesis keys remain
 //! `oracleTaskInstallTime` and `oracleTaskInstall` for existing deployments.
 
-use crate::LONGEVITY_TESTNET_CHAIN_ID;
+use crate::{EthChainSpec, LONGEVITY_TESTNET_CHAIN_ID};
 use alloc::{format, string::String};
-use alloy_genesis::Genesis;
 use alloy_primitives::{Address, Bytes, B256, U256};
 
 /// Complete immutable input for the one-shot bridge installation.
@@ -26,11 +25,12 @@ pub struct DeltaConfig {
 /// Parse explicit inputs without silently disabling malformed present keys.
 ///
 /// `From<Genesis>` remains infallible. The SDK rejects invalid inputs at startup.
-/// Standalone executors propagate the same error before returning a block.
-pub(crate) fn parse(chain_id: u64, genesis: &Genesis) -> Result<Option<DeltaConfig>, String> {
-    if chain_id != LONGEVITY_TESTNET_CHAIN_ID {
+/// Execution only needs the full configuration on the Delta activation block.
+pub fn delta_config<S: EthChainSpec + ?Sized>(spec: &S) -> Result<Option<DeltaConfig>, String> {
+    if spec.chain().id() != LONGEVITY_TESTNET_CHAIN_ID {
         return Ok(None);
     }
+    let genesis = spec.genesis();
     let fields = &genesis.config.extra_fields;
     let (time, config) = (fields.get("oracleTaskInstallTime"), fields.get("oracleTaskInstall"));
     if time.is_none() && config.is_none() {
@@ -96,7 +96,8 @@ pub(crate) fn parse(chain_id: u64, genesis: &Genesis) -> Result<Option<DeltaConf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChainSpec, EthChainSpec};
+    use crate::{Chain, ChainSpec, ForkCondition, GravityHardfork};
+    use alloy_genesis::Genesis;
     use serde_json::json;
 
     fn genesis() -> Genesis {
@@ -117,10 +118,29 @@ mod tests {
     }
 
     #[test]
+    fn oracle_task_install_schedules_delta_for_testnet_in_both_constructors() {
+        let genesis = genesis();
+        let testnet = Chain::from(LONGEVITY_TESTNET_CHAIN_ID);
+        let built = ChainSpec::builder().chain(testnet).genesis(genesis.clone()).build();
+        let parsed = ChainSpec::from(genesis.clone());
+        for spec in [&parsed, &built] {
+            assert_eq!(
+                spec.gravity_hardforks.fork(GravityHardfork::Delta),
+                ForkCondition::Timestamp(30)
+            );
+        }
+        assert_eq!(delta_config(&parsed), delta_config(&built));
+
+        let other = ChainSpec::builder().chain(Chain::from(127_001)).genesis(genesis).build();
+        assert_eq!(other.gravity_hardforks.fork(GravityHardfork::Delta), ForkCondition::Never);
+        assert!(delta_config(&other).unwrap().is_none());
+    }
+
+    #[test]
     fn oracle_task_install_strict_schema_and_other_chain_scope() {
         let base = genesis();
         let spec = ChainSpec::from(base.clone());
-        let config = spec.delta_config().unwrap().unwrap();
+        let config = delta_config(&spec).unwrap().unwrap();
         assert_eq!(config.timestamp, 30);
         assert_eq!(config.source_id, U256::from(123));
         assert_eq!(config.task_config.as_ref(), b"abc");
@@ -133,19 +153,21 @@ mod tests {
         ] {
             let mut invalid = base.clone();
             invalid.config.extra_fields.insert(key.into(), value);
-            assert!(ChainSpec::from(invalid.clone()).delta.is_err());
+            assert!(delta_config(&ChainSpec::from(invalid.clone())).is_err());
             invalid.config.chain_id = 1625;
-            assert!(ChainSpec::from(invalid).delta.unwrap().is_none());
+            assert!(delta_config(&ChainSpec::from(invalid)).unwrap().is_none());
         }
         for key in ["oracleTaskInstall", "oracleTaskInstallTime", "gammaTime"] {
             let mut invalid = base.clone();
             invalid.config.extra_fields.remove(key);
-            assert!(ChainSpec::from(invalid).delta.is_err());
+            assert!(delta_config(&ChainSpec::from(invalid)).is_err());
         }
         let mut disabled = base;
         disabled.config.extra_fields.remove("oracleTaskInstall");
         disabled.config.extra_fields.remove("oracleTaskInstallTime");
-        assert!(ChainSpec::from(disabled).delta.unwrap().is_none());
+        let disabled = ChainSpec::from(disabled);
+        assert_eq!(disabled.gravity_hardforks.fork(GravityHardfork::Delta), ForkCondition::Never);
+        assert!(delta_config(&disabled).unwrap().is_none());
     }
 
     #[test]
@@ -154,7 +176,7 @@ mod tests {
             let mut input = genesis();
             input.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["sourceId"] =
                 json!(format!("{source_id:#x}"));
-            ChainSpec::from(input).delta
+            delta_config(&ChainSpec::from(input))
         };
 
         let largest = U256::from(u64::MAX);
@@ -185,7 +207,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .insert(key.into(), value);
-            assert!(ChainSpec::from(invalid).delta.is_err(), "{key}");
+            assert!(delta_config(&ChainSpec::from(invalid)).is_err(), "{key}");
         }
     }
 }

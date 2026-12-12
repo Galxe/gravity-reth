@@ -511,11 +511,12 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
         unimplemented!("transact_system_txn not implemented for this ConfigureEvm")
     }
 
-    /// Returns a new [`ParallelExecutor`].
+    /// Returns a [`ParallelExecutor`] for a history batch starting after the given parent.
     #[cfg(feature = "std")]
     fn parallel_executor<'a, DB: ParallelDatabase + 'a>(
         &self,
         db: DB,
+        parent_timestamp: u64,
     ) -> Box<dyn ParallelExecutor<Primitives = Self::Primitives, Error = BlockExecutionError> + 'a>;
 }
 

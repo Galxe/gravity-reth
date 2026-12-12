@@ -1,13 +1,15 @@
 //! Testnet Delta at the real canonical pipe's epoch-change early return.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
-use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{address, hex, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
 use gravity_storage::block_view_storage::BlockViewStorage;
+use reth_chainspec::gravity_system_contracts::{onBlockStartCall, BLOCK_ADDR};
 use reth_node_builder::EngineNodeLauncher;
 use reth_node_ethereum::{node::EthereumAddOns, EthereumNode};
 use reth_pipe_exec_layer_ext_v2::{new_pipe_exec_layer_api, ExecutionArgs};
 use reth_provider::{providers::BlockchainProvider, BlockHashReader, HeaderProvider};
+use revm::bytecode::opcode as op;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -21,6 +23,40 @@ const BRIDGE: Address = address!("E82c61Ac9Ec2041b493118051afa4F18a55dC876");
 const CALLBACK_RUNTIME: &[u8] = include_bytes!(
     "../../../../ethereum/evm/src/hardfork/bytecodes/oracle_task_install/NativeOracle.bin"
 );
+
+/// Test-only Blocker storage, seeded so a skipped metadata call cannot look like an absent
+/// Receiver.
+const OBSERVED_RECEIVER: U256 = U256::MAX;
+
+fn probe_block_start(genesis: &mut serde_json::Value) {
+    let implementation = Address::repeat_byte(0xbc);
+    // Only onBlockStart records the Receiver code hash. PUSH0 NOT selects the isolated slot.
+    let mut code = vec![op::PUSH0, op::CALLDATALOAD, op::PUSH1, 224, op::SHR, op::PUSH4];
+    code.extend(onBlockStartCall::SELECTOR);
+    code.extend([op::EQ, op::ISZERO, op::PUSH1]);
+    let skip = code.len();
+    code.extend([0, op::JUMPI, op::PUSH20]);
+    code.extend_from_slice(RECEIVER.as_slice());
+    code.extend([op::EXTCODEHASH, op::PUSH0, op::NOT, op::SSTORE]);
+    code[skip] = u8::try_from(code.len()).unwrap();
+    code.push(op::JUMPDEST);
+
+    // EIP-1167 delegate proxy keeps Blocker's caller and storage and bubbles return/revert data.
+    // Relocate its success JUMPDEST (offset 0x2b) past the probe.
+    let success = u8::try_from(code.len() + 0x2b).unwrap();
+    code.extend(hex!("363d3d373d3d3d363d73"));
+    code.extend_from_slice(implementation.as_slice());
+    code.extend(hex!("5af43d82803e903d9160"));
+    code.extend([success, op::JUMPI, op::REVERT, op::JUMPDEST, op::RETURN]);
+
+    let alloc = genesis["alloc"].as_object_mut().unwrap();
+    let blocker = alloc.get_mut(&format!("{BLOCK_ADDR:#x}")).unwrap();
+    let original = blocker["code"].take();
+    blocker["code"] = json!(Bytes::from(code));
+    blocker["storage"][format!("{OBSERVED_RECEIVER:#x}")] = json!("0x01");
+    let account = json!({ "balance": "0x0", "code": original });
+    assert!(alloc.insert(format!("{implementation:#x}"), account).is_none());
+}
 
 fn receiver_runtime() -> Bytes {
     // Independent fixture construction checks the installer's immutable mapping.
@@ -79,6 +115,7 @@ fn run_epoch_boundary_case(jump_over_delta: bool) {
         "taskConfig": "0x616263", "receiverCodeHash": keccak256(receiver_runtime()),
         "trustedBridge": BRIDGE,
     });
+    probe_block_start(&mut genesis);
     // Keep initialized protocol contracts, but require deployment of Receiver.
     genesis["alloc"].as_object_mut().unwrap().remove(&format!("{RECEIVER:#x}"));
     genesis["alloc"][format!("{TASK_CONFIG:#x}")]["storage"] = json!({});
@@ -144,6 +181,7 @@ async fn run_epoch_boundary(builder: Builder, start: u64, install_time: u64) -> 
     tokio::task::block_in_place(|| {
         let chain = Chain::new(&rpc, spec.chain.id());
         assert!(chain.code(RECEIVER, first.number).is_empty());
+        assert_eq!(chain.storage(BLOCK_ADDR, OBSERVED_RECEIVER, first.number), B256::ZERO);
         let gamma_hash = keccak256(include_bytes!(
             "../../../../ethereum/evm/src/hardfork/bytecodes/gamma/NativeOracle.bin"
         ));
@@ -169,6 +207,11 @@ async fn run_epoch_boundary(builder: Builder, start: u64, install_time: u64) -> 
     assert_eq!(activation.epoch, first.epoch + 1);
     tokio::task::block_in_place(|| {
         let chain = Chain::new(&rpc, spec.chain.id());
+        assert_eq!(
+            chain.storage(BLOCK_ADDR, OBSERVED_RECEIVER, activation.number),
+            keccak256(receiver_runtime()),
+            "Delta must be visible to onBlockStart before the epoch change"
+        );
         assert_eq!(chain.code(RECEIVER, activation.number), receiver_runtime());
         assert_eq!(read(&chain, RECEIVER, trustedBridgeCall {}, activation.number), BRIDGE);
         assert_eq!(

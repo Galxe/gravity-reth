@@ -1,5 +1,5 @@
-//! Delta installs the missing Testnet Bridge at the end of one block.
-//! Historical Gamma and its deployed bytecode are independent of Delta.
+//! Delta installs the missing Testnet Bridge before the activation block’s metadata and
+//! transactions. Historical Gamma and its deployed bytecode are independent of Delta.
 
 use super::gamma::{
     NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
@@ -9,7 +9,9 @@ use alloc::{format, vec::Vec};
 use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
-use reth_chainspec::{DeltaConfig, EthChainSpec, GravityHardfork};
+use reth_chainspec::{
+    delta_config, DeltaConfig, EthChainSpec, GravityHardfork, LONGEVITY_TESTNET_CHAIN_ID,
+};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -64,8 +66,8 @@ sol! {
 pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<(), BlockExecutionError> {
-    if let Some(config) = spec.delta_config().map_err(BlockExecutionError::msg)? {
-        checked_receiver_runtime(config)?;
+    if let Some(config) = delta_config(spec).map_err(BlockExecutionError::msg)? {
+        checked_receiver_runtime(&config)?;
     }
     Ok(())
 }
@@ -76,14 +78,13 @@ pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
     spec: &S,
     recovered_timestamp: u64,
 ) -> Result<(), BlockExecutionError> {
-    let Some(config) = spec
-        .delta_config()
+    let Some(config) = delta_config(spec)
         .map_err(BlockExecutionError::msg)?
         .filter(|config| recovered_timestamp >= config.timestamp)
     else {
         return Ok(())
     };
-    check_installed_code(db, config)
+    check_installed_code(db, &config)
 }
 
 // Governance may edit task bytes or change the callback after installation.
@@ -97,38 +98,31 @@ fn check_installed_code<DB: Database>(
     Ok(())
 }
 
-/// Before Delta keep Gamma's existing transition. Once eligible, only a Gamma
-/// `NativeOracle` needs the installation EVM. Later blocks leave governance edits alone.
-pub(crate) fn prepare_post_block<'a, DB: alloy_evm::Database + DatabaseCommit>(
-    db: &mut DB,
-    spec: &'a impl EthChainSpec,
-    block_number: u64,
+/// Only decode the Bridge parameters on the actual timestamp crossing.
+pub(crate) fn activation_config(
+    spec: &impl EthChainSpec,
     timestamp: u64,
-    epoch_change: bool,
-) -> Result<Option<&'a DeltaConfig>, BlockExecutionError> {
-    let delta = spec.delta_config().map_err(BlockExecutionError::msg)?;
-    let Some(config) = delta.filter(|d| timestamp >= d.timestamp) else {
-        if !epoch_change &&
-            spec.gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp)
-        {
-            super::gamma::apply_state_changes(
-                &mut super::common::DbHardforkState(db),
-                block_number,
-                timestamp,
-            )?;
-        }
+    parent_timestamp: u64,
+) -> Result<Option<DeltaConfig>, BlockExecutionError> {
+    if spec.chain_id() != LONGEVITY_TESTNET_CHAIN_ID ||
+        !spec
+            .gravity_hardforks()
+            .fork(GravityHardfork::Delta)
+            .transitions_at_timestamp(timestamp, parent_timestamp)
+    {
         return Ok(None)
-    };
-    let native = db
-        .basic(NATIVE_ORACLE_ADDRESS)
-        .map_err(BlockExecutionError::other)?
-        .ok_or_else(|| failure("NativeOracle is missing"))?;
-    match native.code_hash {
-        NATIVE_ORACLE_CALLBACK_CODE_HASH => Ok(None),
-        NATIVE_ORACLE_POST_FORK_CODE_HASH => Ok(Some(config)),
-        hash => Err(failure(&format!("unexpected NativeOracle runtime hash {hash}"))),
     }
+    let config = delta_config(spec)
+        .map_err(BlockExecutionError::msg)?
+        .ok_or_else(|| failure("scheduled without installation inputs"))?;
+    Ok(Some(config))
+}
+
+/// Preserve the original Gamma hook only until Delta replaces its runtime.
+pub(crate) fn run_gamma(spec: &impl EthChainSpec, timestamp: u64) -> bool {
+    let forks = spec.gravity_hardforks();
+    forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
+        !forks.is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
 }
 
 /// Writes use the current block's execution state. On any error the executor
@@ -139,20 +133,20 @@ pub(crate) fn prepare_post_block<'a, DB: alloy_evm::Database + DatabaseCommit>(
 pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
     config: &DeltaConfig,
-    env: EvmEnv,
+    env: &EvmEnv,
     block_number: u64,
     execution_path: &'static str,
 ) -> Result<(), BlockExecutionError> {
     let timestamp: u64 = env.block_env.timestamp.saturating_to();
     let native = check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH)?;
     check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
-    let before = configuration(db, &env, config)?;
+    let before = configuration(db, env, config)?;
     if !before.is_empty() {
         return Err(failure("expected empty Testnet Bridge configuration"))
     }
     install_receiver(db, config)?;
-    if query(db, &env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
-        query(db, &env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
+    if query(db, env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
+        query(db, env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
     {
         return Err(failure("Receiver trust does not match installation inputs"))
     }
@@ -166,7 +160,7 @@ pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     db.commit(core::iter::once((NATIVE_ORACLE_ADDRESS, replacement)).collect());
     mutate(
         db,
-        &env,
+        env,
         ORACLE_TASK_CONFIG_ADDRESS,
         setTaskCall {
             sourceType: 0,
@@ -177,11 +171,11 @@ pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     )?;
     mutate(
         db,
-        &env,
+        env,
         NATIVE_ORACLE_ADDRESS,
         setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
     )?;
-    let after = configuration(db, &env, config)?;
+    let after = configuration(db, env, config)?;
     check_installed_code(db, config)?;
     if !after.matches(config, timestamp) ||
         after.other_source_types().ne(before.other_source_types())

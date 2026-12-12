@@ -289,9 +289,13 @@ where
     fn parallel_executor<'a, DB: ParallelDatabase + 'a>(
         &self,
         db: DB,
+        parent_timestamp: u64,
     ) -> Box<dyn ParallelExecutor<Primitives = Self::Primitives, Error = BlockExecutionError> + 'a>
     {
-        self.parallel_executor_with_delegated_safety(db, DelegatedSafetyConfig::disabled())
+        let mut executor =
+            self.parallel_executor_with_delegated_safety(db, DelegatedSafetyConfig::disabled());
+        executor.history_parent_timestamp = Some(parent_timestamp);
+        executor
     }
 
     fn transact_system_txn<DB: Database>(

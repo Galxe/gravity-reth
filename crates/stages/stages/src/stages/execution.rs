@@ -290,7 +290,13 @@ where
         self.ensure_consistency(provider, input.checkpoint().block_number, None)?;
 
         let db = StateProviderDatabase(LatestStateProviderRef::new(provider));
-        let mut executor = self.evm_config.parallel_executor(db);
+        // Seed the history batch once, including after a restart or unwind.
+        let parent = input.checkpoint().block_number;
+        let parent_timestamp = provider
+            .header_by_number(parent)?
+            .ok_or_else(|| ProviderError::HeaderNotFound(parent.into()))?
+            .timestamp();
+        let mut executor = self.evm_config.parallel_executor(db, parent_timestamp);
 
         // Progress tracking
         let mut stage_progress = start_block;
@@ -706,8 +712,12 @@ mod tests {
 
     #[test]
     fn oracle_task_install_staged_history_unwinds_and_retries_across_timestamp_jump() {
+        use alloy_consensus::{SignableTransaction, TxLegacy};
+        use alloy_primitives::Signature;
         use reth_chainspec::{Chain, LONGEVITY_TESTNET_CHAIN_ID, MAINNET};
-        use reth_primitives_traits::Block as _;
+        use reth_consensus::test_utils::TestConsensus;
+        use reth_ethereum_primitives::TransactionSigned;
+        use reth_primitives_traits::{Block as _, SignerRecoverable};
         use reth_provider::{
             test_utils::create_test_provider_factory_with_chain_spec, StateProvider,
         };
@@ -749,7 +759,36 @@ mod tests {
         );
         let factory = create_test_provider_factory_with_chain_spec(spec.clone());
         let provider = factory.provider_rw().unwrap();
-        let codes: [(Address, &[u8]); 2] = [
+        // H contains a single user transaction. Its calldata concatenates getTask(0, 123,
+        // 0x0101...) and getDefaultCallback(0). Neither getter can observe a block-end install.
+        let observer = address!("000000000000000000000000000000000000cafe");
+        let mut input = vec![0u8; 100 + 36];
+        input[..4].copy_from_slice(&keccak256("getTask(uint32,uint256,bytes32)")[..4]);
+        input[67] = 123;
+        input[68..100].fill(1);
+        input[100..104].copy_from_slice(&keccak256("getDefaultCallback(uint32)")[..4]);
+        let tx = TxLegacy {
+            to: observer.into(),
+            input: input.into(),
+            gas_limit: 250_000,
+            gas_price: 1,
+            ..Default::default()
+        };
+        let probe: TransactionSigned = tx.into_signed(Signature::test_signature()).into();
+        let sender = probe.recover_signer().unwrap();
+        let funded = Account { nonce: 0, balance: U256::from(250_000), bytecode_hash: None };
+        provider.tx_ref().put::<tables::PlainAccountState>(sender, funded).unwrap();
+
+        // STATICCALL the task getter with the first 100 bytes. Its ABI result contains
+        // updatedAt at 0x40 and the first config word at 0x80. Store them in slots 0 and 1.
+        let mut code = hex!("60645f5f37 60a05f60645f73").to_vec();
+        code.extend(tasks.as_slice());
+        code.extend(hex!("5afa50 6040515f55 608051600155"));
+        // STATICCALL the callback getter with the final 36 bytes. Store its address in slot 2.
+        code.extend(hex!("602460645f37 60205f60245f73"));
+        code.extend(native.as_slice());
+        code.extend(hex!("5afa50 5f51600255 00"));
+        let codes: [(Address, &[u8]); 3] = [
             (
                 native,
                 include_bytes!(concat!(
@@ -764,6 +803,7 @@ mod tests {
                     "/../../ethereum/evm/src/hardfork/bytecodes/gamma/OracleTaskConfig.bin"
                 )),
             ),
+            (observer, &code),
         ];
         for (address, code) in codes {
             let hash = keccak256(code);
@@ -802,6 +842,7 @@ mod tests {
                     ..Default::default()
                 },
                 body: alloy_consensus::BlockBody {
+                    transactions: if number == 2 { vec![probe.clone()] } else { vec![] },
                     withdrawals: Some(
                         serde_json::from_value(serde_json::json!([{
                             "index": format!("0x{number:x}"),
@@ -830,9 +871,10 @@ mod tests {
         receipts.commit().unwrap();
         drop(receipts);
         provider.commit().unwrap();
+        let consensus = Arc::new(TestConsensus::default());
         let mut stage = ExecutionStage::new(
-            EthEvmConfig::new(spec.clone()),
-            Arc::new(EthBeaconConsensus::new(spec)),
+            EthEvmConfig::new(spec),
+            consensus.clone(),
             ExecutionStageThresholds {
                 max_blocks: Some(100),
                 max_changes: None,
@@ -842,13 +884,33 @@ mod tests {
             MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
             ExExManagerHandle::empty(),
         );
+        let observed = |state: &dyn StateProvider| {
+            [0u64, 1, 2].map(|slot| {
+                state
+                    .storage(observer, B256::from(U256::from(slot).to_be_bytes::<32>()))
+                    .unwrap()
+                    .unwrap_or_default()
+            })
+        };
+        let expected = [
+            U256::from(103),
+            U256::from(0x616263) << 232,
+            U256::from_be_slice(receiver.as_slice()),
+        ];
         let provider = factory.provider_rw().unwrap();
         let output =
             stage.execute(&*provider, ExecInput { target: Some(3), checkpoint: None }).unwrap();
         assert_eq!(output.checkpoint.block_number, 3);
         provider.commit().unwrap();
+        factory.static_file_provider().commit().unwrap();
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(observed(&state), expected);
+        let receipt = provider.receipt(0).unwrap().unwrap();
+        assert!(receipt.success && (21_000..250_000).contains(&receipt.cumulative_gas_used));
+        let paid = state.basic_account(&sender).unwrap().unwrap();
+        assert_eq!(paid.nonce, 1);
+        assert_eq!(funded.balance - paid.balance, U256::from(receipt.cumulative_gas_used));
         assert_eq!(
             state.basic_account(&recipient).unwrap().unwrap().balance,
             U256::from(3_000_000_000u64)
@@ -901,17 +963,18 @@ mod tests {
         // Reject H after its EVM changes have run. Even the open write transaction
         // must still expose H-1, so the same input can be retried without cleanup.
         let input = ExecInput { target: Some(3), checkpoint: Some(unwound.checkpoint) };
-        let reject = Arc::new(reth_consensus::test_utils::TestConsensus::default());
-        reject.set_fail_validation(true);
-        let consensus = std::mem::replace(&mut stage.consensus, reject);
         let provider = factory.provider_rw().unwrap();
+        assert_eq!(observed(&LatestStateProviderRef::new(&*provider)), [U256::ZERO; 3]);
+        consensus.set_fail_validation(true);
         assert_matches!(
             stage.execute(&*provider, input),
             Err(StageError::Block { block, error: BlockErrorKind::Validation(_) })
                 if block.block.number == 2
         );
-        stage.consensus = consensus;
+        consensus.set_fail_validation(false);
         let state = LatestStateProviderRef::new(&*provider);
+        assert_eq!(observed(&state), [U256::ZERO; 3]);
+        assert_eq!(state.basic_account(&sender).unwrap(), Some(funded));
         assert_eq!(
             state.basic_account(&recipient).unwrap().unwrap().balance,
             U256::from(1_000_000_000u64)
@@ -934,8 +997,12 @@ mod tests {
         let replayed = stage.execute(&*provider, input).unwrap();
         assert_eq!(replayed.checkpoint.block_number, 3);
         provider.commit().unwrap();
+        factory.static_file_provider().commit().unwrap();
         let provider = factory.provider().unwrap();
         let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(observed(&state), expected);
+        assert_eq!(state.basic_account(&sender).unwrap(), Some(paid));
+        assert_eq!(provider.receipt(0).unwrap(), Some(receipt));
         assert_eq!(
             state.basic_account(&recipient).unwrap().unwrap().balance,
             U256::from(3_000_000_000u64)

@@ -12,8 +12,9 @@ Reth installs these together at one timestamp boundary.
 
 ## 2. Behavior
 
-On chain `7771625`, H is the first block at or after T on the valid Gamma history.
-Transactions in H use the preceding runtimes. At H block end, one atomic transition:
+On chain `7771625`, H is the first block with `parent.timestamp < T <= block.timestamp`.
+H−1 retains the original Gamma state. At the start of H, before metadata
+(`onBlockStart`), DKG, JWK, epoch reconfiguration and user transactions, Delta
 
 1. Installs the fixed-address `GBridgeReceiver`, with the configured Sender/source ID.
 2. Replaces NativeOracle with the Contracts #119 runtime.
@@ -38,9 +39,9 @@ Genesis `config` contains `oracleTaskInstallTime` and an `oracleTaskInstall` obj
 | `receiverCodeHash` | Exact nonzero runtime hash including Receiver immutables |
 | `trustedBridge` | Nonzero Sender address |
 
-The object accepts exactly those five fields. Both installation keys absent disables
-installation; malformed explicit inputs reject execution. Other chains ignore them.
-Freeze public-network values before release; test fixtures do not select them.
+The object accepts exactly those five fields. Omitting both keys disables
+installation. SDK startup rejects malformed explicit inputs. Other chains
+ignore them. Freeze public-network values before release.
 
 Gamma must already have executed before the scheduled upgrade. The two Oracle runtimes must be the
 historical Gamma pair. Source type 0 must be empty, with no default callback or
@@ -50,31 +51,31 @@ balances, Oracle progress and history survive the transition.
 
 ## 4. Implementation
 
-`ChainSpec` parses the two keys once. Live, epoch-change, historical and
-committed RPC execution borrow the result. RPC simulation skips the migration.
-ExEx backfill is outside this rollout.
+`ChainSpec::from` and `ChainSpecBuilder` register `GravityHardfork::Delta`
+from the Testnet timestamp. Startup, recovery and the crossing block read the
+Bridge parameters from `genesis()`. Ordinary blocks only consult the fork
+schedule. Historical Gamma keeps its original block-end behavior up to H−1.
 
 ### Activation and replay
 
-On valid history, H still satisfies `parent.timestamp < T <= block.timestamp`.
-Delta evaluates the block timestamp and NativeOracle code hash. Before T,
-preserve Gamma execution. At or after T, install from the exact Gamma version,
-skip the Delta version, and reject unknown versions. Only installation builds
-the extra EVM. Ordinary blocks leave governance changes alone.
+- The live pipe applies Delta alongside Alpha before processing system transactions.
+  An epoch change can return early with the installed state intact.
+- Historical execution bypasses the pipe. The stage supplies the checkpoint
+  header timestamp to the executor once per batch. Each block becomes the next
+  parent. Live user execution skips this history hook.
+- Committed RPC replay uses the same crossing in `apply_activation_changes`.
+  Simulation skips it. ExEx backfill is outside this rollout.
 
-This replaces the original #131 proposal to pass a parent timestamp into every
-executor. All four validators must run the matching binary and verified config
-before T. The SDK checks the three expected runtimes at a recovered checkpoint
-at or past T. Restore a valid checkpoint or replay from before T on mismatch.
-Standalone replay must start from a trusted state. Bypassing recovery with a
-stale Gamma state already past T would install late. A code hash alone cannot
-prove the original contents of mutable storage.
+Upgrade all four validators with matching configuration before T. The SDK checks
+the three expected runtimes on recovery at or past T. Restore a valid checkpoint
+or replay from before T on mismatch. There is no late installation. Subsequent
+governance changes to mutable task and callback storage remain in effect.
 
 ### Failure boundary
 
 Both Solidity setters read and write the current block state. Verify Receiver
 bindings, all three runtimes, task bytes, actual block timestamp and callback
-before returning the block. Failure discards the live executor before write-back,
+before processing transactions. Failure discards the live executor before write-back,
 the uncommitted history batch or the request-local RPC state. Retry from the
 parent. An executor that failed midway may contain partial writes.
 
@@ -84,7 +85,10 @@ records Contracts sources, compiler settings, hashes and Receiver immutable offs
 
 ## 5. Focused verification commands
 
-Builds and runtime tests run on Gravity Dev. Owning checks:
+Run on Gravity Dev. The live epoch tests record the Receiver hash inside
+`onBlockStart`. A history test uses H's first user transaction to record the
+task bytes, update time and default callback, then unwinds and replays H.
+Committed RPC tests check state before processing transactions.
 
 ```sh
 cargo test --locked -p reth-chainspec oracle_task_install

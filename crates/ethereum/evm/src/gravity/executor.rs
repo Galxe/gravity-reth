@@ -5,7 +5,7 @@ use super::{
     GravityChainReader, GravityEvm, GravityEvmFactory,
 };
 use crate::{
-    hardfork::{alpha, common::DbHardforkState, delta, eip_2935},
+    hardfork::{alpha, common::DbHardforkState, delta, eip_2935, gamma},
     RethReceiptBuilder,
 };
 use alloc::{format, sync::Arc};
@@ -159,15 +159,18 @@ where
         self.inner.evm.block().timestamp().saturating_to()
     }
 
-    /// Applies the Prague and Alpha activation-block changes, in the pipe's order.
+    /// Applies Prague, Alpha and Delta activation-block changes, in the pipe's order.
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
-        // A block before both forks cannot activate either; skip reading the parent header.
+        // Only committed block replay enters this path.
         if !chain_spec.is_prague_active_at_timestamp(timestamp) &&
             !chain_spec
                 .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp)
+                .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) &&
+            !chain_spec
+                .gravity_hardforks()
+                .is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
         {
             return Ok(())
         }
@@ -196,7 +199,13 @@ where
             timestamp,
             parent_timestamp,
             number,
-        )
+        )?;
+        if let Some(config) = delta::activation_config(chain_spec, timestamp, parent_timestamp)? {
+            let evm = &mut self.inner.evm;
+            let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
+            delta::install_bridge(evm.db_mut(), &config, &env, number, "rpc-committed-replay")?;
+        }
+        Ok(())
     }
 
     /// Re-executes the `onBlockStart` a pre-Alpha DKG epoch-change block executed but left out
@@ -334,32 +343,27 @@ where
     }
 
     fn finish(self) -> Result<(Self::Evm, BlockExecutionResult<Receipt>), BlockExecutionError> {
-        if self.chain_block.is_none() {
-            return self.inner.finish()
+        let (number, timestamp) = (self.block_number(), self.block_timestamp());
+        let chain_spec = self.inner.spec.clone();
+
+        if self.epoch_change {
+            let inner = self.inner;
+            return Ok((
+                inner.evm,
+                BlockExecutionResult {
+                    receipts: inner.receipts,
+                    requests: Default::default(),
+                    gas_used: inner.cumulative_tx_gas_used,
+                    blob_gas_used: inner.blob_gas_used,
+                },
+            ))
         }
 
-        let number = self.block_number();
-        let timestamp = self.block_timestamp();
-        let spec = self.inner.spec.as_ref();
-        // Epoch blocks skip Ethereum post-execution, but can still cross the installation time.
-        let (mut evm, result) = if self.epoch_change {
-            (
-                self.inner.evm,
-                BlockExecutionResult {
-                    receipts: self.inner.receipts,
-                    requests: Default::default(),
-                    gas_used: self.inner.cumulative_tx_gas_used,
-                    blob_gas_used: self.inner.blob_gas_used,
-                },
-            )
-        } else {
-            self.inner.finish()?
-        };
-        if let Some(config) =
-            delta::prepare_post_block(evm.db_mut(), spec, number, timestamp, self.epoch_change)?
-        {
-            let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
-            delta::install_bridge(evm.db_mut(), config, env, number, "rpc-committed-replay")?;
+        let is_chain_block = self.chain_block.is_some();
+        let (mut evm, result) = self.inner.finish()?;
+        // The Gamma migration runs after the Ethereum post-execution changes, like grevm's.
+        if is_chain_block && delta::run_gamma(chain_spec.as_ref(), timestamp) {
+            gamma::apply_state_changes(&mut DbHardforkState(evm.db_mut()), number, timestamp)?;
         }
         Ok((evm, result))
     }
@@ -457,7 +461,7 @@ mod oracle_task_install_tests {
     }
 
     #[test]
-    fn oracle_task_install_rpc_committed_normal_and_epoch_finish_install_identically() {
+    fn oracle_task_install_rpc_committed_normal_and_epoch_start_with_delta() {
         for epoch in [false, true] {
             assert_rpc_installation(epoch);
         }
@@ -471,6 +475,7 @@ mod oracle_task_install_tests {
         let evm = factory.evm_factory().create_evm(seeded_db(), env(100));
         let mut executor = factory.create_executor(evm, ctx(true));
         executor.apply_pre_execution_changes().unwrap();
+        assert_installed(executor.evm_mut().db_mut(), 100);
         assert_eq!(executor.epoch_change, epoch, "exercise the actual early-return branch");
         let (mut evm, result) = executor.finish().unwrap();
         assert_installed(evm.db_mut(), 100);

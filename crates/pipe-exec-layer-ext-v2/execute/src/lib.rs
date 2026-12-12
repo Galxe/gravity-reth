@@ -683,7 +683,7 @@ impl<Storage: GravityStorage> Core<Storage> {
                 self.execute_ordered_block(ordered_block, &parent_header)
             }
             ReceivedBlock::HistoryBlock(recovered_block) => {
-                self.execute_history_block(*recovered_block)
+                self.execute_history_block(*recovered_block, parent_header.timestamp)
             }
         };
 
@@ -1278,6 +1278,11 @@ impl<Storage: GravityStorage> Core<Storage> {
             block_number,
         );
 
+        // Metadata and epoch reconfiguration must see the installed Bridge.
+        executor
+            .apply_delta(&evm_env, parent_header.timestamp, block_number)
+            .unwrap_or_else(|error| panic!("{error}"));
+
         // Gravity Alpha hardfork: gas-exempt system transactions (L2 —
         // construction side). Computed once for protocol system txs and
         // optional TestnetOwnerFix. See system-tx gas-exempt design §3.2.
@@ -1310,7 +1315,7 @@ impl<Storage: GravityStorage> Core<Storage> {
         let fix_owner_results = testnet_owner_fix::execute_forced_transfers(
             &mut *executor,
             self.chain_spec.as_ref(),
-            &evm_env,
+            evm_env,
             system_tx_gas_price,
             block_number,
             block_ts,
@@ -1320,9 +1325,6 @@ impl<Storage: GravityStorage> Core<Storage> {
         let (metadata_txn_result, validator_txn_results) = match system_outcome {
             SystemTxnExecutionOutcome::EpochChanged { mut system_results, validators } => {
                 system_results.extend(fix_owner_results);
-                executor
-                    .apply_delta_on_epoch_change(evm_env, block_number)
-                    .unwrap_or_else(|error| panic!("{error}"));
                 let bundle = executor.take_bundle();
                 return system_txns_into_executed_ordered_block_result(
                     system_results,
@@ -1445,9 +1447,13 @@ impl<Storage: GravityStorage> Core<Storage> {
     }
 
     /// Only used for testing.
-    fn execute_history_block(&self, block: RecoveredBlock<Block>) -> ExecuteOrderedBlockResult {
+    fn execute_history_block(
+        &self,
+        block: RecoveredBlock<Block>,
+        parent_timestamp: u64,
+    ) -> ExecuteOrderedBlockResult {
         let state = self.storage.get_state_view().unwrap();
-        let mut executor = self.evm_config.parallel_executor(state);
+        let mut executor = self.evm_config.parallel_executor(state, parent_timestamp);
         let outcome = executor.execute(&block).unwrap_or_else(|err| {
             serde_json::to_writer(
                 std::io::BufWriter::new(
