@@ -1,5 +1,5 @@
-use crate::{ChainSpec, DepositContract};
-use alloc::{boxed::Box, vec::Vec};
+use crate::{ChainSpec, DeltaConfig, DepositContract};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use alloy_chains::Chain;
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_genesis::Genesis;
@@ -72,6 +72,11 @@ pub trait EthChainSpec: Send + Sync + Unpin + Debug {
     /// chain_spec.gravity_hardforks().is_fork_active_at_timestamp(GravityHardfork::Beta, ts);
     /// ```
     fn gravity_hardforks(&self) -> &reth_ethereum_forks::ChainHardforks;
+
+    /// Parsed Testnet Delta inputs, shared across block executors.
+    fn delta_config(&self) -> Result<Option<&DeltaConfig>, String> {
+        Ok(None)
+    }
 
     /// Returns the Gravity protocol minimum base fee (in wei) applicable at the given
     /// block, or `None` if no floor applies at that height.
@@ -168,6 +173,10 @@ impl<H: BlockHeader> EthChainSpec for ChainSpec<H> {
 
     fn gravity_hardforks(&self) -> &reth_ethereum_forks::ChainHardforks {
         &self.gravity_hardforks
+    }
+
+    fn delta_config(&self) -> Result<Option<&DeltaConfig>, String> {
+        self.delta.as_ref().map(Option::as_ref).map_err(Clone::clone)
     }
 
     /// Gravity base fee floor schedule for the **main** branch.

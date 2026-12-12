@@ -15,7 +15,7 @@ use reth_provider::{
     LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateWriter,
     StaticFileProviderFactory, StatsReader, StorageLocation, TransactionVariant,
 };
-use reth_revm::database::StateProviderDatabase;
+use reth_revm::{database::StateProviderDatabase, db::BundleState};
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
     ExecutionCheckpoint, ExecutionStageThresholds, Stage, StageCheckpoint, StageError, StageId,
@@ -318,6 +318,7 @@ where
 
         let mut blocks = Vec::new();
         let mut results = Vec::new();
+        let mut bundle = BundleState::default();
         for block_number in start_block..=max_block {
             // Fetch the block
             let fetch_block_start = Instant::now();
@@ -353,6 +354,8 @@ where
                 })
             }
             results.push(result);
+            // Reverts are indexed from the batch's first block. Keep one entry per block.
+            bundle.extend(executor.take_bundle());
 
             execution_duration += execute_start.elapsed();
 
@@ -383,7 +386,7 @@ where
             // Check if we should commit now
             if self.thresholds.is_end_of_batch(
                 block_number - start_block,
-                executor.size_hint() as u64,
+                bundle.size_hint() as u64,
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
@@ -393,7 +396,7 @@ where
 
         // prepare execution output for writing
         let time = Instant::now();
-        let mut state = ExecutionOutcome::from_blocks(start_block, executor.take_bundle(), results);
+        let mut state = ExecutionOutcome::from_blocks(start_block, bundle, results);
         let write_preparation_duration = time.elapsed();
 
         // log the gas per second for the range we just executed
@@ -699,6 +702,258 @@ mod tests {
             MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
             ExExManagerHandle::empty(),
         )
+    }
+
+    #[test]
+    fn oracle_task_install_staged_history_unwinds_and_retries_across_timestamp_jump() {
+        use reth_chainspec::{Chain, LONGEVITY_TESTNET_CHAIN_ID, MAINNET};
+        use reth_primitives_traits::Block as _;
+        use reth_provider::{
+            test_utils::create_test_provider_factory_with_chain_spec, StateProvider,
+        };
+        let native = address!("00000000000000000000000000000001625f4000");
+        let tasks = address!("00000000000000000000000000000001625f1009");
+        let receiver = address!("595475934ed7d9faa7fca28341c2ce583904a44e");
+        // Independently patch the frozen artifact; begin without Receiver code.
+        let mut receiver_code = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ethereum/evm/src/hardfork/bytecodes/oracle_task_install/GBridgeReceiver.bin"
+        ))
+        .to_vec();
+        for offset in [84, 153, 790, 832] {
+            receiver_code[offset..offset + 32]
+                .copy_from_slice(&U256::from(123).to_be_bytes::<32>());
+        }
+        let receiver_hash = keccak256(&receiver_code);
+        let mut genesis = MAINNET.genesis().clone();
+        genesis.timestamp = 0;
+        genesis.config.chain_id = LONGEVITY_TESTNET_CHAIN_ID;
+        genesis.config.extra_fields.insert("gammaTime".into(), serde_json::json!(10));
+        genesis.config.extra_fields.insert("oracleTaskInstallTime".into(), serde_json::json!(100));
+        genesis.config.extra_fields.insert(
+            "oracleTaskInstall".into(),
+            serde_json::json!({
+                "sourceId":"0x7b", "taskName":format!("{:#x}", B256::repeat_byte(1)),
+                "taskConfig":"0x616263", "receiverCodeHash":format!("{receiver_hash:#x}"),
+                "trustedBridge":"0x000000000000000000000000000000000000007b"
+            }),
+        );
+        let spec = Arc::new(
+            ChainSpecBuilder::from(&*MAINNET)
+                .chain(Chain::from(LONGEVITY_TESTNET_CHAIN_ID))
+                .genesis(genesis)
+                .shanghai_activated()
+                .cancun_activated()
+                .prague_activated()
+                .build(),
+        );
+        let factory = create_test_provider_factory_with_chain_spec(spec.clone());
+        let provider = factory.provider_rw().unwrap();
+        let codes: [(Address, &[u8]); 2] = [
+            (
+                native,
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../ethereum/evm/src/hardfork/bytecodes/gamma/NativeOracle.bin"
+                )),
+            ),
+            (
+                tasks,
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../ethereum/evm/src/hardfork/bytecodes/gamma/OracleTaskConfig.bin"
+                )),
+            ),
+        ];
+        for (address, code) in codes {
+            let hash = keccak256(code);
+            provider
+                .tx_ref()
+                .put::<tables::PlainAccountState>(
+                    address,
+                    Account { nonce: 1, balance: U256::ZERO, bytecode_hash: Some(hash) },
+                )
+                .unwrap();
+            provider
+                .tx_ref()
+                .put::<tables::Bytecodes>(hash, Bytecode::new_raw(code.to_vec().into()))
+                .unwrap();
+        }
+        let receipts_root =
+            B256::from(hex!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"));
+        let requests_hash =
+            B256::from(hex!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        // Touch the same ordinary account in every block. A batch-wide
+        // revert would erase the first credit when unwinding only H and H+1.
+        let recipient = address!("000000000000000000000000000000000000abcd");
+        let mut parent_hash = B256::ZERO;
+        for (number, timestamp) in [(0, 98), (1, 99), (2, 103), (3, 104)] {
+            let block = Block {
+                header: alloy_consensus::Header {
+                    number,
+                    timestamp,
+                    parent_hash,
+                    receipts_root,
+                    requests_hash: Some(requests_hash),
+                    gas_limit: 30_000_000,
+                    excess_blob_gas: Some(0),
+                    blob_gas_used: Some(0),
+                    parent_beacon_block_root: Some(B256::ZERO),
+                    ..Default::default()
+                },
+                body: alloy_consensus::BlockBody {
+                    withdrawals: Some(
+                        serde_json::from_value(serde_json::json!([{
+                            "index": format!("0x{number:x}"),
+                            "validatorIndex": "0x1",
+                            "address": recipient,
+                            "amount": "0x1"
+                        }]))
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            }
+            .seal_slow();
+            parent_hash = block.hash();
+            provider.insert_historical_block(block.try_recover().unwrap()).unwrap();
+        }
+        provider
+            .static_file_provider()
+            .latest_writer(StaticFileSegment::Headers)
+            .unwrap()
+            .commit()
+            .unwrap();
+        let static_files = provider.static_file_provider();
+        let mut receipts = static_files.latest_writer(StaticFileSegment::Receipts).unwrap();
+        receipts.increment_block(0).unwrap();
+        receipts.commit().unwrap();
+        drop(receipts);
+        provider.commit().unwrap();
+        let mut stage = ExecutionStage::new(
+            EthEvmConfig::new(spec.clone()),
+            Arc::new(EthBeaconConsensus::new(spec)),
+            ExecutionStageThresholds {
+                max_blocks: Some(100),
+                max_changes: None,
+                max_cumulative_gas: None,
+                max_duration: None,
+            },
+            MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
+            ExExManagerHandle::empty(),
+        );
+        let provider = factory.provider_rw().unwrap();
+        let output =
+            stage.execute(&*provider, ExecInput { target: Some(3), checkpoint: None }).unwrap();
+        assert_eq!(output.checkpoint.block_number, 3);
+        provider.commit().unwrap();
+        let provider = factory.provider().unwrap();
+        let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(3_000_000_000u64)
+        );
+        assert_eq!(
+            state.basic_account(&receiver).unwrap().unwrap().bytecode_hash,
+            Some(receiver_hash)
+        );
+        assert_eq!(
+            state.basic_account(&native).unwrap().unwrap().bytecode_hash,
+            Some(keccak256(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../ethereum/evm/src/hardfork/bytecodes/oracle_task_install/NativeOracle.bin"
+            ))))
+        );
+        let map = |key: U256, root: U256| {
+            let mut words = [0u8; 64];
+            words[..32].copy_from_slice(&key.to_be_bytes::<32>());
+            words[32..].copy_from_slice(&root.to_be_bytes::<32>());
+            U256::from_be_bytes(keccak256(words).0)
+        };
+        let task_base = map(
+            U256::from_be_bytes(B256::repeat_byte(1).0),
+            map(U256::from(123), map(U256::ZERO, U256::from(1))),
+        );
+        assert_eq!(
+            state
+                .storage(tasks, B256::from((task_base + U256::from(1)).to_be_bytes::<32>()))
+                .unwrap(),
+            Some(U256::from(103))
+        );
+        let callback_slot = B256::from(map(U256::ZERO, U256::from(2)).to_be_bytes::<32>());
+        assert_eq!(
+            state.storage(native, callback_slot).unwrap(),
+            Some(U256::from_be_slice(receiver.as_slice()))
+        );
+        drop(provider);
+
+        let provider = factory.provider_rw().unwrap();
+        let unwound = stage
+            .unwind(
+                &*provider,
+                UnwindInput { checkpoint: output.checkpoint, unwind_to: 1, bad_block: None },
+            )
+            .unwrap();
+        assert_eq!(unwound.checkpoint.block_number, 1);
+        provider.commit().unwrap();
+        factory.static_file_provider().commit().unwrap();
+
+        // Reject H after its EVM changes have run. Even the open write transaction
+        // must still expose H-1, so the same input can be retried without cleanup.
+        let input = ExecInput { target: Some(3), checkpoint: Some(unwound.checkpoint) };
+        let reject = Arc::new(reth_consensus::test_utils::TestConsensus::default());
+        reject.set_fail_validation(true);
+        let consensus = std::mem::replace(&mut stage.consensus, reject);
+        let provider = factory.provider_rw().unwrap();
+        assert_matches!(
+            stage.execute(&*provider, input),
+            Err(StageError::Block { block, error: BlockErrorKind::Validation(_) })
+                if block.block.number == 2
+        );
+        stage.consensus = consensus;
+        let state = LatestStateProviderRef::new(&*provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(1_000_000_000u64)
+        );
+        assert!(state.basic_account(&receiver).unwrap().is_none());
+        assert_eq!(
+            state.basic_account(&native).unwrap().unwrap().bytecode_hash,
+            Some(keccak256(codes[0].1))
+        );
+        assert_eq!(
+            state.basic_account(&tasks).unwrap().unwrap().bytecode_hash,
+            Some(keccak256(codes[1].1))
+        );
+        assert_eq!(state.storage(native, callback_slot).unwrap().unwrap_or_default(), U256::ZERO);
+        for offset in [0u64, 1] {
+            let slot = B256::from((task_base + U256::from(offset)).to_be_bytes::<32>());
+            assert_eq!(state.storage(tasks, slot).unwrap().unwrap_or_default(), U256::ZERO);
+        }
+
+        let replayed = stage.execute(&*provider, input).unwrap();
+        assert_eq!(replayed.checkpoint.block_number, 3);
+        provider.commit().unwrap();
+        let provider = factory.provider().unwrap();
+        let state = LatestStateProviderRef::new(&provider);
+        assert_eq!(
+            state.basic_account(&recipient).unwrap().unwrap().balance,
+            U256::from(3_000_000_000u64)
+        );
+        assert_eq!(
+            state.basic_account(&receiver).unwrap().unwrap().bytecode_hash,
+            Some(receiver_hash)
+        );
+        assert_eq!(
+            state.storage(native, callback_slot).unwrap(),
+            Some(U256::from_be_slice(receiver.as_slice()))
+        );
+        assert_eq!(
+            state
+                .storage(tasks, B256::from((task_base + U256::from(1)).to_be_bytes::<32>()))
+                .unwrap(),
+            Some(U256::from(103))
+        );
     }
 
     #[test]

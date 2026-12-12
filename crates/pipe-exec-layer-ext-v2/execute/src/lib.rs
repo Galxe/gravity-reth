@@ -1310,7 +1310,7 @@ impl<Storage: GravityStorage> Core<Storage> {
         let fix_owner_results = testnet_owner_fix::execute_forced_transfers(
             &mut *executor,
             self.chain_spec.as_ref(),
-            evm_env,
+            &evm_env,
             system_tx_gas_price,
             block_number,
             block_ts,
@@ -1320,6 +1320,9 @@ impl<Storage: GravityStorage> Core<Storage> {
         let (metadata_txn_result, validator_txn_results) = match system_outcome {
             SystemTxnExecutionOutcome::EpochChanged { mut system_results, validators } => {
                 system_results.extend(fix_owner_results);
+                executor
+                    .apply_delta_on_epoch_change(evm_env, block_number)
+                    .unwrap_or_else(|error| panic!("{error}"));
                 let bundle = executor.take_bundle();
                 return system_txns_into_executed_ordered_block_result(
                     system_results,

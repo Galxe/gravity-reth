@@ -1,0 +1,191 @@
+//! Delta installs the Testnet Bridge after Gamma. The genesis keys remain
+//! `oracleTaskInstallTime` and `oracleTaskInstall` for existing deployments.
+
+use crate::LONGEVITY_TESTNET_CHAIN_ID;
+use alloc::{format, string::String};
+use alloy_genesis::Genesis;
+use alloy_primitives::{Address, Bytes, B256, U256};
+
+/// Complete immutable input for the one-shot bridge installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaConfig {
+    /// Unix seconds at which the installation boundary is crossed.
+    pub timestamp: u64,
+    /// External source chain identifier.
+    pub source_id: U256,
+    /// The sole task name for this source.
+    pub task_name: B256,
+    /// Opaque task bytes, independently interpreted by the relayer.
+    pub task_config: Bytes,
+    /// Exact deployed Receiver runtime hash, including its immutables.
+    pub receiver_code_hash: B256,
+    /// Sender trusted by the fixed Receiver.
+    pub trusted_bridge: Address,
+}
+
+/// Parse explicit inputs without silently disabling malformed present keys.
+///
+/// `From<Genesis>` remains infallible. The SDK rejects invalid inputs at startup.
+/// Standalone executors propagate the same error before returning a block.
+pub(crate) fn parse(chain_id: u64, genesis: &Genesis) -> Result<Option<DeltaConfig>, String> {
+    if chain_id != LONGEVITY_TESTNET_CHAIN_ID {
+        return Ok(None);
+    }
+    let fields = &genesis.config.extra_fields;
+    let (time, config) = (fields.get("oracleTaskInstallTime"), fields.get("oracleTaskInstall"));
+    if time.is_none() && config.is_none() {
+        return Ok(None);
+    }
+    let error = |detail: &str| format!("Delta: {detail}");
+    let timestamp = time
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| error("oracleTaskInstallTime must be a Unix-seconds integer"))?;
+    let object = config
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("oracleTaskInstall must be an object"))?;
+    const KEYS: [&str; 5] =
+        ["sourceId", "taskName", "taskConfig", "receiverCodeHash", "trustedBridge"];
+    if object.len() != KEYS.len() || object.keys().any(|key| !KEYS.contains(&key.as_str())) {
+        return Err(error("oracleTaskInstall requires exactly sourceId, taskName, taskConfig, receiverCodeHash, trustedBridge"));
+    }
+    let hex = |key: &str| -> Result<&str, String> {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| value.starts_with("0x") && value.len() > 2)
+            .ok_or_else(|| error(&format!("{key} must be a nonempty 0x-prefixed hex string")))
+    };
+    let source_id = hex("sourceId")?.parse::<U256>().map_err(|_| error("invalid sourceId"))?;
+    if source_id > U256::from(u64::MAX) {
+        return Err(error("sourceId must fit in u64"));
+    }
+    let task_name = hex("taskName")?.parse::<B256>().map_err(|_| error("invalid taskName"))?;
+    let task_config =
+        hex("taskConfig")?.parse::<Bytes>().map_err(|_| error("invalid taskConfig"))?;
+    let receiver_code_hash =
+        hex("receiverCodeHash")?.parse::<B256>().map_err(|_| error("invalid receiverCodeHash"))?;
+    let trusted_bridge =
+        hex("trustedBridge")?.parse::<Address>().map_err(|_| error("invalid trustedBridge"))?;
+    if source_id.is_zero() ||
+        task_name.is_zero() ||
+        receiver_code_hash.is_zero() ||
+        trusted_bridge.is_zero()
+    {
+        return Err(error("sourceId, taskName, receiverCodeHash, trustedBridge must be nonzero"));
+    }
+    if task_config.is_empty() || task_config.len() > 4096 {
+        return Err(error("taskConfig length must be between 1 and 4096 bytes"));
+    }
+    let gamma = fields
+        .get("gammaTime")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| error("gammaTime must be configured"))?;
+    if timestamp <= genesis.timestamp || gamma >= timestamp {
+        return Err(error("installation must follow genesis and gammaTime"));
+    }
+    Ok(Some(DeltaConfig {
+        timestamp,
+        source_id,
+        task_name,
+        task_config,
+        receiver_code_hash,
+        trusted_bridge,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChainSpec, EthChainSpec};
+    use serde_json::json;
+
+    fn genesis() -> Genesis {
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = LONGEVITY_TESTNET_CHAIN_ID;
+        genesis.timestamp = 10;
+        genesis.config.extra_fields.insert("gammaTime".into(), json!(20));
+        genesis.config.extra_fields.insert("oracleTaskInstallTime".into(), json!(30));
+        genesis.config.extra_fields.insert(
+            "oracleTaskInstall".into(),
+            json!({
+                "sourceId":"0x7b", "taskName":format!("{:#x}", B256::repeat_byte(1)),
+                "taskConfig":"0x616263", "receiverCodeHash":format!("{:#x}", B256::repeat_byte(2)),
+                "trustedBridge":"0x0000000000000000000000000000000000001234"
+            }),
+        );
+        genesis
+    }
+
+    #[test]
+    fn oracle_task_install_strict_schema_and_other_chain_scope() {
+        let base = genesis();
+        let spec = ChainSpec::from(base.clone());
+        let config = spec.delta_config().unwrap().unwrap();
+        assert_eq!(config.timestamp, 30);
+        assert_eq!(config.source_id, U256::from(123));
+        assert_eq!(config.task_config.as_ref(), b"abc");
+        for (key, value) in [
+            ("oracleTaskInstallTime", json!("30")),
+            ("oracleTaskInstallTime", json!(null)),
+            ("oracleTaskInstallTime", json!(10)),
+            ("oracleTaskInstall", json!({})),
+            ("gammaTime", json!(30)),
+        ] {
+            let mut invalid = base.clone();
+            invalid.config.extra_fields.insert(key.into(), value);
+            assert!(ChainSpec::from(invalid.clone()).delta.is_err());
+            invalid.config.chain_id = 1625;
+            assert!(ChainSpec::from(invalid).delta.unwrap().is_none());
+        }
+        for key in ["oracleTaskInstall", "oracleTaskInstallTime", "gammaTime"] {
+            let mut invalid = base.clone();
+            invalid.config.extra_fields.remove(key);
+            assert!(ChainSpec::from(invalid).delta.is_err());
+        }
+        let mut disabled = base;
+        disabled.config.extra_fields.remove("oracleTaskInstall");
+        disabled.config.extra_fields.remove("oracleTaskInstallTime");
+        assert!(ChainSpec::from(disabled).delta.unwrap().is_none());
+    }
+
+    #[test]
+    fn oracle_task_install_source_id_u64_boundary() {
+        let config_with_id = |source_id: U256| {
+            let mut input = genesis();
+            input.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["sourceId"] =
+                json!(format!("{source_id:#x}"));
+            ChainSpec::from(input).delta
+        };
+
+        let largest = U256::from(u64::MAX);
+        assert_eq!(config_with_id(largest).unwrap().unwrap().source_id, largest);
+        assert!(config_with_id(largest + U256::from(1))
+            .unwrap_err()
+            .contains("sourceId must fit in u64"));
+    }
+
+    #[test]
+    fn oracle_task_install_rejects_invalid_hex_zero_and_unbounded_config() {
+        for (key, value) in [
+            ("sourceId", json!(123)),
+            ("sourceId", json!("0x0")),
+            ("taskName", json!("0x01")),
+            ("taskConfig", json!("0x")),
+            ("taskConfig", json!(format!("0x{}", "ab".repeat(4097)))),
+            ("receiverCodeHash", json!(format!("{:#x}", B256::ZERO))),
+            ("trustedBridge", json!(format!("{:#x}", Address::ZERO))),
+            ("caller", json!("0x1234")),
+        ] {
+            let mut invalid = genesis();
+            invalid
+                .config
+                .extra_fields
+                .get_mut("oracleTaskInstall")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(key.into(), value);
+            assert!(ChainSpec::from(invalid).delta.is_err(), "{key}");
+        }
+    }
+}

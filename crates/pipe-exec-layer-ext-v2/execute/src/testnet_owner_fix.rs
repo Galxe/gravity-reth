@@ -38,7 +38,7 @@ type Executor<'a> =
 pub(crate) fn execute_forced_transfers(
     executor: Executor<'_>,
     chain_spec: &ChainSpec,
-    evm_env: EvmEnv,
+    evm_env: &EvmEnv,
     system_tx_gas_price: u128,
     block_number: u64,
     block_timestamp: u64,
@@ -173,7 +173,7 @@ mod tests {
         let out = execute_forced_transfers(
             &mut executor,
             spec.as_ref(),
-            EvmEnv::default(),
+            &EvmEnv::default(),
             0,
             1,
             FIX_V2_TS,
@@ -193,7 +193,7 @@ mod tests {
         let out = execute_forced_transfers(
             &mut executor,
             spec.as_ref(),
-            EvmEnv::default(),
+            &EvmEnv::default(),
             0,
             1,
             FIX_TS,
@@ -220,7 +220,7 @@ mod tests {
         let out = execute_forced_transfers(
             &mut executor,
             spec.as_ref(),
-            EvmEnv::default(),
+            &EvmEnv::default(),
             0,
             2,
             FIX_V2_TS + 1,
@@ -255,7 +255,7 @@ mod tests {
         let out = execute_forced_transfers(
             &mut executor,
             spec.as_ref(),
-            EvmEnv::default(),
+            &EvmEnv::default(),
             0,
             2,
             FIX_TS + 1,

@@ -16,6 +16,7 @@ mod constants;
 pub use constants::*;
 
 mod api;
+mod delta;
 /// Gravity-specific hardforks module.
 mod gravity;
 pub mod gravity_system_contracts;
@@ -30,6 +31,7 @@ pub use reth_ethereum_forks::*;
 
 pub use alloy_evm::EvmLimitParams;
 pub use api::EthChainSpec;
+pub use delta::DeltaConfig;
 pub use gravity::{
     is_block_gas_last_gate_active, is_eip7702_lockdown_active, is_gravity_system_caller,
     is_system_tx_gas_exempt, system_txs_form_head_prefix, GravityHardfork,

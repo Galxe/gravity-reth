@@ -1,6 +1,6 @@
 //! Parallel EVM executor using Grevm
 
-use crate::RethReceiptBuilder;
+use crate::{hardfork::delta, RethReceiptBuilder};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip4895::Withdrawal, eip7685::Requests};
@@ -16,9 +16,7 @@ use grevm::{
     DynParallelPrecompile, GrevmConfig, ParallelBundleState, ParallelState, Scheduler,
     TxExecutionOutcome,
 };
-use reth_chainspec::{
-    EthChainSpec, EthereumHardfork, EthereumHardforks, GravityHardfork, Hardforks,
-};
+use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, Hardforks};
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_evm::{
     execute::{
@@ -103,6 +101,22 @@ where
             custom_precompiles: None,
             grevm_config,
         }
+    }
+
+    /// An epoch block exits before ordinary post-execution changes.
+    pub fn apply_delta_on_epoch_change(
+        &mut self,
+        env: EvmEnv,
+        block_number: u64,
+    ) -> Result<(), BlockExecutionError> {
+        let db = self.state.as_mut().unwrap();
+        let timestamp = env.block_env.timestamp.saturating_to();
+        if let Some(delta) =
+            delta::prepare_post_block(db, self.chain_spec.as_ref(), block_number, timestamp, true)?
+        {
+            delta::install_bridge(db, delta, env, block_number, "grevm-epoch")?;
+        }
+        Ok(())
     }
 
     fn apply_pre_execution_changes(
@@ -272,18 +286,16 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        // Gravity hardforks are end-of-block state transitions. The first block
-        // at or after gammaTime executes against the old runtime and commits the
-        // new runtime in its post-state, so upgraded contracts are visible in
-        // the following block. The migration itself is codehash-idempotent, which
-        // keeps canonical, history, and sequential execution aligned even when a
-        // replay batch starts after the exact activation timestamp.
-        if self
-            .chain_spec
-            .gravity_hardforks()
-            .is_fork_active_at_timestamp(GravityHardfork::Gamma, block.timestamp())
-        {
-            crate::hardfork::gamma::apply_state_changes(self, block.number(), block.timestamp())?;
+        if let Some(delta) = delta::prepare_post_block(
+            state,
+            self.chain_spec.as_ref(),
+            block.number(),
+            block.timestamp(),
+            false,
+        )? {
+            let env =
+                self.evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
+            delta::install_bridge(state, delta, env, block.number(), "grevm")?;
         }
 
         // Note: `SystemCaller::try_on_state_with` (source-aware `OnStateHook` notification)
