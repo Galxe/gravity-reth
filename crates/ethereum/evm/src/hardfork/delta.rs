@@ -214,10 +214,10 @@ fn install_receiver<DB: Database>(
 ) -> Result<(), BlockExecutionError> {
     let runtime = checked_receiver_runtime(config)?;
     let previous = overlay.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
-    if let Some(info) = &previous {
-        if info.nonce != 0 || (info.code_hash != B256::ZERO && info.code_hash != keccak256([])) {
-            return Err(failure("Receiver account conflicts with installation inputs"))
-        }
+    if previous.as_ref().is_some_and(|info| {
+        info.nonce != 0 || (info.code_hash != B256::ZERO && info.code_hash != keccak256([]))
+    }) {
+        return Err(failure("Receiver account conflicts with installation inputs"))
     }
     let created = previous.is_none();
     let mut receiver = Account::from(AccountInfo {
