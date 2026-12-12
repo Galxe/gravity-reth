@@ -108,7 +108,7 @@ where
         }
     }
 
-    /// The live pipe executes system transactions before calling execute_one.
+    /// The live pipe executes system transactions before calling `execute_one`.
     pub fn validate_installation_config(&self) -> Result<(), BlockExecutionError> {
         self.installation.as_ref().map(|_| ()).map_err(|err| BlockExecutionError::msg(err.clone()))
     }

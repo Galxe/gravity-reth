@@ -170,7 +170,7 @@ where
         // All three activation checks use the same canonical parent.
         self.installation = reth_chainspec::oracle_task_install_config(chain_spec)
             .map_err(BlockExecutionError::msg)?;
-        if !self.installation.as_ref().is_some_and(|c| timestamp >= c.timestamp) &&
+        if self.installation.as_ref().is_none_or(|c| timestamp < c.timestamp) &&
             !chain_spec.is_prague_active_at_timestamp(timestamp) &&
             !chain_spec
                 .gravity_hardforks()
