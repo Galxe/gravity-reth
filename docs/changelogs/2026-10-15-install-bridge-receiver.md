@@ -32,7 +32,7 @@ Genesis `config` contains `oracleTaskInstallTime` and an `oracleTaskInstall` obj
 | Field | Value |
 | --- | --- |
 | `oracleTaskInstallTime` | Integer Unix seconds, after genesis and `gammaTime` |
-| `sourceId` | Nonzero `0x` U256 |
+| `sourceId` | Nonzero `0x` source ID that fits in u64 |
 | `taskName` | Nonzero `0x` bytes32 |
 | `taskConfig` | `0x` bytes, length 1–4096 |
 | `receiverCodeHash` | Exact nonzero runtime hash including Receiver immutables |
@@ -55,8 +55,8 @@ its unit tests are in `oracle_task_install/tests.rs`. Canonical normal/epoch exe
 staged history and committed-block RPC replay supply real parent timestamps to it.
 RPC simulation does not install. ExEx backfill is outside this rollout's scope.
 
-The installer stages Gamma inside its overlay before checking the Oracle code, covering
-an epoch block that crosses both timestamps. Runtime changes and both Solidity setters
+The installer stages Gamma inside its overlay, including when an epoch block
+crosses both timestamps. Gamma verifies the Oracle code pair before installation. Runtime changes and both Solidity setters
 commit together; a failure discards the staged changes. Gamma recognizes the exact
 successor runtime only in the configured, activated scope. Historical Gamma bytes stay
 frozen. The [runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)
@@ -82,33 +82,11 @@ Tests cover state preservation, rollback, H/H+1, epoch returns, replay and simul
 boundaries. The empty-block Grevm test covers installation hooks/accounting, not
 parallel-versus-sequential transaction scheduling.
 
-## 6. Review and integration
+## 6. Integration
 
-Merge order: [Contracts #119](https://github.com/Galxe/gravity_chain_core_contracts/pull/119)
-→ [Reth #457](https://github.com/Galxe/gravity-reth/pull/457)
-→ [SDK #844](https://github.com/Galxe/gravity-sdk/pull/844)
-→ [Mono #132](https://github.com/Galxe/mono-grav/pull/132).
-No database schema migration or public activation is performed by publishing these PRs.
-
-## 7. Verification record and October 16 cleanup
-
-Gravity Dev verified Reth `f028d188e207a5963af38120e76f7f406e563d6d`: 21 installer/RPC
-tests, one staged-history test and two canonical epoch cases passed. SDK
-`4412093c7cb48c39843c2b16ab19eb5926c06ba1` passed its locked release build. The focused
-four-message callback flow and full twelve-message installation/recovery flow each
-passed once, including independent archive verification. Mono owns the detailed evidence.
-
-The October 16 cleanup consolidates the three Reth changelogs, extracts the unit-test
-module, shares the RPC installation fixture, removes duplicate nonce/empty-block
-samples and corrects the empty-block test's name and coverage description. Production
-logic, configuration, bytecode artifacts and dependency pins are unchanged.
-
-The user explicitly requested no rebuild or test rerun for this cleanup. The edited
-tests have not been compiled or executed again; the prior results above describe the
-previous test tree and unchanged production implementation, not a new test run.
-
-## 8. Remaining work
-
-Hosted checks, human approval, merge and release remain separate gates. The callback
-batch-gas budget question remains tracked in Contracts #119 and Mono's guide.
-SDK #843 and randomness recovery are outside this change.
+[SDK #862](https://github.com/Galxe/gravity-sdk/pull/862) pins the v1.10 Reth
+implementation and retains the release revision of Gravity Aptos. The
+[Gravity DEV acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
+cover callback continuation and installation with original-database replay.
+[Roadmap #161](https://github.com/Galxe/mono-grav/issues/161) tracks public
+activation and the separate Mainnet migration.

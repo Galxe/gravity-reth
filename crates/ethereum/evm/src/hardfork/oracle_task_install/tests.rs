@@ -1,5 +1,8 @@
 use super::*;
-use crate::{parallel_execute::GrevmExecutor, EthEvmConfig};
+use crate::{
+    hardfork::gamma::NATIVE_ORACLE_POST_FORK_CODE_HASH, parallel_execute::GrevmExecutor,
+    EthEvmConfig,
+};
 use alloy_genesis::Genesis;
 use reth_chainspec::{Chain, ChainSpec, ChainSpecBuilder, LONGEVITY_TESTNET_CHAIN_ID, MAINNET};
 use reth_evm::parallel_execute::ParallelExecutor;
@@ -10,6 +13,13 @@ use revm::{
     state::{AccountId, EvmStorageSlot, TransactionId},
 };
 use std::{io, sync::Arc};
+
+sol! {
+    struct SourceProgress { uint128 latestNonce; uint128 latestPosition; }
+    struct DataRecord { uint64 recordedAt; uint256 blockNumber; bytes data; }
+    function getSourceProgress(uint32 sourceType, uint256 sourceId) external view returns (SourceProgress);
+    function getRecord(uint32 sourceType, uint256 sourceId, uint128 nonce) external view returns (DataRecord);
+}
 
 const T: u64 = 100;
 const BRIDGE: Address = address!("0000000000000000000000000000000000001234");
@@ -28,7 +38,7 @@ fn oracle_task_install_startup_rejects_stale_receiver_hash() {
     validate_startup_config(&spec).unwrap();
     spec.genesis.config.extra_fields.get_mut("oracleTaskInstall").unwrap()["trustedBridge"] =
         serde_json::json!(format!("{COINBASE:#x}"));
-    validate_config(&spec).unwrap();
+    oracle_task_install_config(&spec).unwrap();
     let error = validate_startup_config(&spec).unwrap_err().to_string();
     assert!(error.contains("receiverCodeHash mismatch"), "{error}");
 }
@@ -50,14 +60,15 @@ fn oracle_task_install_recovery_checks_runtimes_after_activation() {
     assert!(error.contains(&BRIDGE_RECEIVER.to_string()), "{error}");
 }
 
-fn install<DB: Database + DatabaseCommit>(
+fn install<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
     spec: &ChainSpec,
     env: EvmEnv,
     parent: Option<u64>,
     number: u64,
 ) -> Result<(), BlockExecutionError> {
-    apply_state_changes_for_block(db, spec, env, parent, number, "unit-test")
+    let config = oracle_task_install_config(spec).map_err(BlockExecutionError::msg)?;
+    apply_post_block(db, config.as_ref(), env, parent, number, "unit-test", false)
 }
 
 fn receiver_code() -> Bytes {
@@ -477,12 +488,22 @@ fn oracle_task_install_gamma_successor_is_scoped_and_preserves_h_plus_one_code()
     use crate::hardfork::{common::DbHardforkState, gamma};
     let spec = spec();
     let mut db = seeded_db();
-    gamma::apply_state_changes_for_block(&mut DbHardforkState(&mut db), spec.as_ref(), 72, T - 1)
-        .unwrap();
+    gamma::apply_state_changes_for_block(
+        &mut DbHardforkState(&mut db),
+        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
+        72,
+        T - 1,
+    )
+    .unwrap();
     install(&mut db, spec.as_ref(), env(T), Some(T - 1), 73).unwrap();
     let upgraded = db.basic(NATIVE_ORACLE_ADDRESS).unwrap();
-    gamma::apply_state_changes_for_block(&mut DbHardforkState(&mut db), spec.as_ref(), 74, T + 1)
-        .unwrap();
+    gamma::apply_state_changes_for_block(
+        &mut DbHardforkState(&mut db),
+        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
+        74,
+        T + 1,
+    )
+    .unwrap();
     assert_eq!(db.basic(NATIVE_ORACLE_ADDRESS).unwrap(), upgraded);
     let mut disabled = (*spec).clone();
     disabled.genesis.config.extra_fields.remove("oracleTaskInstall");
@@ -492,7 +513,7 @@ fn oracle_task_install_gamma_successor_is_scoped_and_preserves_h_plus_one_code()
     for (scope, timestamp) in [(spec.as_ref(), T - 1), (&disabled, T + 1), (&other_chain, T + 1)] {
         assert!(gamma::apply_state_changes_for_block(
             &mut DbHardforkState(&mut db),
-            scope,
+            oracle_task_install_config(scope).unwrap().as_ref(),
             74,
             timestamp
         )
@@ -508,7 +529,7 @@ fn oracle_task_install_gamma_successor_is_scoped_and_preserves_h_plus_one_code()
     insert_code(&mut wrong_task, ORACLE_TASK_CONFIG_ADDRESS, Bytes::from_static(&[0]));
     assert!(gamma::apply_state_changes_for_block(
         &mut DbHardforkState(&mut wrong_task),
-        spec.as_ref(),
+        oracle_task_install_config(spec.as_ref()).unwrap().as_ref(),
         74,
         T + 1
     )
@@ -640,10 +661,11 @@ fn oracle_task_install_reads_current_grevm_cache_and_rejects_malformed_before_mu
         body: Default::default(),
     };
     let block = reth_primitives_traits::RecoveredBlock::new_unhashed(block, Vec::new());
-    assert!(executor.execute_one_with_parent_timestamp(&block, T - 1).is_err());
+    assert!(executor.execute_with_parent_timestamp(&block, T - 1).is_err());
     assert!(executor.take_bundle().state.is_empty());
 }
 
+#[derive(Debug)]
 struct FailSecondSetter {
     inner: DB,
     default_reads: usize,
@@ -745,7 +767,8 @@ fn oracle_task_install_grevm_empty_block_boundary_and_missing_parent() {
     // Empty blocks exercise the installation post hook and accounting, not
     // parallel or sequential transaction scheduling.
     let mut executor = GrevmExecutor::new(spec.clone(), &config, seeded_db());
-    let result = executor.execute_one_with_parent_timestamp(&block, T - 1).unwrap();
+    let installed = executor.execute_with_parent_timestamp(&block, T - 1).unwrap();
+    let result = installed.result;
     assert!(result.receipts.is_empty());
     assert_eq!(result.gas_used, 0);
     assert_eq!(result.blob_gas_used, 0);
@@ -762,8 +785,9 @@ fn oracle_task_install_grevm_empty_block_boundary_and_missing_parent() {
         body: Default::default(),
     };
     let next = reth_primitives_traits::RecoveredBlock::new_unhashed(next, Vec::new());
-    executor.execute_one_with_parent_timestamp(&next, T).unwrap();
-    let state = executor.take_bundle().state;
+    let subsequent = executor.execute_with_parent_timestamp(&next, T).unwrap();
+    assert!(!subsequent.state.state.contains_key(&BRIDGE_RECEIVER));
+    let state = installed.state.state;
     assert!(state.contains_key(&ORACLE_TASK_CONFIG_ADDRESS));
     assert!(state.contains_key(&NATIVE_ORACLE_ADDRESS));
     assert_eq!(
