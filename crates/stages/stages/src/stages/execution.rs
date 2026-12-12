@@ -191,7 +191,7 @@ where
         // If there's any receipts pruning configured, receipts are written directly to database and
         // inconsistencies are expected.
         if provider.prune_modes_ref().has_receipts_pruning() {
-            return Ok(());
+            return Ok(())
         }
 
         // Get next expected receipt number
@@ -232,7 +232,7 @@ where
                     if next_receipt_num_after_unwind > next_static_file_receipt_num {
                         // This means we need a deeper unwind.
                     } else {
-                        return Ok(());
+                        return Ok(())
                     }
                 }
 
@@ -241,7 +241,7 @@ where
                     &static_file_provider,
                     provider,
                     StaticFileSegment::Receipts,
-                )?);
+                )?)
             }
         }
 
@@ -280,7 +280,7 @@ where
     /// Execute the stage
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         if input.target_reached() {
-            return Ok(ExecOutput::done(input.checkpoint()));
+            return Ok(ExecOutput::done(input.checkpoint()))
         }
 
         let start_block = input.next_block();
@@ -291,12 +291,6 @@ where
 
         let db = StateProviderDatabase(LatestStateProviderRef::new(provider));
         let mut executor = self.evm_config.parallel_executor(db);
-        // Timestamp crossings use authenticated chain context, including the
-        // first block in a resumed staged batch.
-        let mut parent_timestamp = provider
-            .header_by_number(start_block.saturating_sub(1))?
-            .ok_or_else(|| ProviderError::HeaderNotFound(start_block.saturating_sub(1).into()))?
-            .timestamp();
 
         // Progress tracking
         let mut stage_progress = start_block;
@@ -344,27 +338,24 @@ where
             // Execute the block
             let execute_start = Instant::now();
 
-            let output = self.metrics.metered_one(&block, |input| {
-                executor.execute_with_parent_timestamp(input, parent_timestamp).map_err(|error| {
-                    StageError::Block {
-                        block: Box::new(block.block_with_parent()),
-                        error: BlockErrorKind::Execution(error),
-                    }
+            let result = self.metrics.metered_one(&block, |input| {
+                executor.execute_one(input).map_err(|error| StageError::Block {
+                    block: Box::new(block.block_with_parent()),
+                    error: BlockErrorKind::Execution(error),
                 })
             })?;
-            parent_timestamp = block.header().timestamp();
 
             if let Err(err) =
-                self.consensus.validate_block_post_execution(&block, &output.result, None, None)
+                self.consensus.validate_block_post_execution(&block, &result, None, None)
             {
                 return Err(StageError::Block {
                     block: Box::new(block.block_with_parent()),
                     error: BlockErrorKind::Validation(err),
-                });
+                })
             }
-            results.push(output.result);
+            results.push(result);
             // Reverts are indexed from the batch's first block. Keep one entry per block.
-            bundle.extend(output.state);
+            bundle.extend(executor.take_bundle());
 
             execution_duration += execute_start.elapsed();
 
@@ -399,7 +390,7 @@ where
                 cumulative_gas,
                 batch_start.elapsed(),
             ) {
-                break;
+                break
             }
         }
 
@@ -430,7 +421,7 @@ where
                 // means that we didn't send the notification to ExExes
                 return Err(StageError::PostExecuteCommit(
                     "Previous post execute commit input wasn't processed",
-                ));
+                ))
             }
         }
 
@@ -444,7 +435,7 @@ where
                 let Some(reverts) =
                     state.bundle.reverts.get_mut((block_number - start_block) as usize)
                 else {
-                    break;
+                    break
                 };
 
                 // If both account history and storage history pruning is configured, clear reverts
@@ -506,7 +497,7 @@ where
         if range.is_empty() {
             return Ok(UnwindOutput {
                 checkpoint: input.checkpoint.with_block_number(input.unwind_to),
-            });
+            })
         }
 
         self.ensure_consistency(provider, input.checkpoint.block_number, Some(unwind_to))?;
@@ -714,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn oracle_task_install_staged_history_uses_real_parent_across_timestamp_jump() {
+    fn oracle_task_install_staged_history_unwinds_and_retries_across_timestamp_jump() {
         use reth_chainspec::{Chain, LONGEVITY_TESTNET_CHAIN_ID, MAINNET};
         use reth_primitives_traits::Block as _;
         use reth_provider::{
@@ -907,8 +898,20 @@ mod tests {
         provider.commit().unwrap();
         factory.static_file_provider().commit().unwrap();
 
-        let provider = factory.provider().unwrap();
-        let state = LatestStateProviderRef::new(&provider);
+        // Reject H after its EVM changes have run. Even the open write transaction
+        // must still expose H-1, so the same input can be retried without cleanup.
+        let input = ExecInput { target: Some(3), checkpoint: Some(unwound.checkpoint) };
+        let reject = Arc::new(reth_consensus::test_utils::TestConsensus::default());
+        reject.set_fail_validation(true);
+        let consensus = std::mem::replace(&mut stage.consensus, reject);
+        let provider = factory.provider_rw().unwrap();
+        assert_matches!(
+            stage.execute(&*provider, input),
+            Err(StageError::Block { block, error: BlockErrorKind::Validation(_) })
+                if block.block.number == 2
+        );
+        stage.consensus = consensus;
+        let state = LatestStateProviderRef::new(&*provider);
         assert_eq!(
             state.basic_account(&recipient).unwrap().unwrap().balance,
             U256::from(1_000_000_000u64)
@@ -927,15 +930,8 @@ mod tests {
             let slot = B256::from((task_base + U256::from(offset)).to_be_bytes::<32>());
             assert_eq!(state.storage(tasks, slot).unwrap().unwrap_or_default(), U256::ZERO);
         }
-        drop(provider);
 
-        let provider = factory.provider_rw().unwrap();
-        let replayed = stage
-            .execute(
-                &*provider,
-                ExecInput { target: Some(3), checkpoint: Some(unwound.checkpoint) },
-            )
-            .unwrap();
+        let replayed = stage.execute(&*provider, input).unwrap();
         assert_eq!(replayed.checkpoint.block_number, 3);
         provider.commit().unwrap();
         let provider = factory.provider().unwrap();

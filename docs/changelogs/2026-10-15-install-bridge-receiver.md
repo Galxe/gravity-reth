@@ -12,7 +12,7 @@ Reth installs these together at one timestamp boundary.
 
 ## 2. Behavior
 
-On chain `7771625`, H is the first block with `parent.timestamp < T <= block.timestamp`.
+On chain `7771625`, H is the first block at or after T on the valid Gamma history.
 Transactions in H use the preceding runtimes. At H block end, one atomic transition:
 
 1. Installs the fixed-address `GBridgeReceiver`, with the configured Sender/source ID.
@@ -42,28 +42,41 @@ The object accepts exactly those five fields. Both installation keys absent disa
 installation; malformed explicit inputs reject execution. Other chains ignore them.
 Freeze public-network values before release; test fixtures do not select them.
 
-Gamma must already be active in the parent. The two Oracle runtimes must be the
+Gamma must already have executed before the scheduled upgrade. The two Oracle runtimes must be the
 historical Gamma pair. Source type 0 must be empty, with no default callback or
 override for this source. The Receiver address may be prefunded but must have no
-code or nonce. Delta rejects preinstalled or partial state. Other source types,
+code or nonce. With Gamma code, Delta rejects existing or partial Bridge configuration. Other source types,
 balances, Oracle progress and history survive the transition.
 
 ## 4. Implementation
 
-`chainspec/src/delta.rs` parses the original keys for Reth and SDK.
-`ethereum/evm/src/hardfork/delta.rs` owns the transition. Canonical execution
-(including epoch changes), staged history and committed-block RPC replay supply
-the real parent timestamp. RPC simulation does not install. ExEx backfill is
-outside this rollout.
+`ChainSpec` parses the two keys once. Live, epoch-change, historical and
+committed RPC execution borrow the result. RPC simulation skips the migration.
+ExEx backfill is outside this rollout.
 
-A block at T+3 with the old Gamma code could follow T-1 or T+1. Only the first
-parent permits installation. The second means the node missed the fork.
-Only H builds the installation EVM. The overlay lets both setters read earlier
-writes and commits once after checking the Receiver bindings, all three runtimes,
-task, actual block timestamp and callback. A failure discards all installation
-writes. Subsequent blocks and recovery check the three runtimes without
-reapplying Gamma or rewriting governed values. Those hashes alone cannot prove
-the original contents of mutable storage. Verify H by replay when necessary.
+### Activation and replay
+
+On valid history, H still satisfies `parent.timestamp < T <= block.timestamp`.
+Delta evaluates the block timestamp and NativeOracle code hash. Before T,
+preserve Gamma execution. At or after T, install from the exact Gamma version,
+skip the Delta version, and reject unknown versions. Only installation builds
+the extra EVM. Ordinary blocks leave governance changes alone.
+
+This replaces the original #131 proposal to pass a parent timestamp into every
+executor. All four validators must run the matching binary and verified config
+before T. The SDK checks the three expected runtimes at a recovered checkpoint
+at or past T. Restore a valid checkpoint or replay from before T on mismatch.
+Standalone replay must start from a trusted state. Bypassing recovery with a
+stale Gamma state already past T would install late. A code hash alone cannot
+prove the original contents of mutable storage.
+
+### Failure boundary
+
+Both Solidity setters read and write the current block state. Verify Receiver
+bindings, all three runtimes, task bytes, actual block timestamp and callback
+before returning the block. Failure discards the live executor before write-back,
+the uncommitted history batch or the request-local RPC state. Retry from the
+parent. An executor that failed midway may contain partial writes.
 
 Historical Gamma code and bytes stay frozen. The
 [runtime README](../../crates/ethereum/evm/src/hardfork/bytecodes/oracle_task_install/README.md)

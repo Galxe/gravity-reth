@@ -9,7 +9,7 @@ use alloc::{format, vec::Vec};
 use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
-use reth_chainspec::{delta_config, DeltaConfig, EthChainSpec};
+use reth_chainspec::{DeltaConfig, EthChainSpec, GravityHardfork};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -64,8 +64,8 @@ sol! {
 pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<(), BlockExecutionError> {
-    if let Some(config) = delta_config(spec).map_err(BlockExecutionError::msg)? {
-        checked_receiver_runtime(&config)?;
+    if let Some(config) = spec.delta_config().map_err(BlockExecutionError::msg)? {
+        checked_receiver_runtime(config)?;
     }
     Ok(())
 }
@@ -76,13 +76,14 @@ pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
     spec: &S,
     recovered_timestamp: u64,
 ) -> Result<(), BlockExecutionError> {
-    let Some(config) = delta_config(spec)
+    let Some(config) = spec
+        .delta_config()
         .map_err(BlockExecutionError::msg)?
         .filter(|config| recovered_timestamp >= config.timestamp)
     else {
         return Ok(())
     };
-    check_installed_code(db, &config)
+    check_installed_code(db, config)
 }
 
 // Governance may edit task bytes or change the callback after installation.
@@ -96,18 +97,21 @@ fn check_installed_code<DB: Database>(
     Ok(())
 }
 
-/// Apply historical Gamma until Delta. Only the crossing needs a system-call EVM.
-/// The old code hash alone cannot distinguish a timestamp jump from a missed fork.
+/// Before Delta keep Gamma's existing transition. Once eligible, only a Gamma
+/// `NativeOracle` needs the installation EVM. Later blocks leave governance edits alone.
 pub(crate) fn prepare_post_block<'a, DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
-    delta: Option<&'a DeltaConfig>,
-    parent_timestamp: Option<u64>,
+    spec: &'a impl EthChainSpec,
     block_number: u64,
     timestamp: u64,
-    run_gamma: bool,
+    epoch_change: bool,
 ) -> Result<Option<&'a DeltaConfig>, BlockExecutionError> {
+    let delta = spec.delta_config().map_err(BlockExecutionError::msg)?;
     let Some(config) = delta.filter(|d| timestamp >= d.timestamp) else {
-        if run_gamma {
+        if !epoch_change &&
+            spec.gravity_hardforks()
+                .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp)
+        {
             super::gamma::apply_state_changes(
                 &mut super::common::DbHardforkState(db),
                 block_number,
@@ -116,20 +120,23 @@ pub(crate) fn prepare_post_block<'a, DB: alloy_evm::Database + DatabaseCommit>(
         }
         return Ok(None)
     };
-    let parent = parent_timestamp.ok_or_else(|| failure("missing parent timestamp"))?;
-    if parent < config.gamma_time {
-        return Err(failure("Gamma must already be active in the parent block"))
+    let native = db
+        .basic(NATIVE_ORACLE_ADDRESS)
+        .map_err(BlockExecutionError::other)?
+        .ok_or_else(|| failure("NativeOracle is missing"))?;
+    match native.code_hash {
+        NATIVE_ORACLE_CALLBACK_CODE_HASH => Ok(None),
+        NATIVE_ORACLE_POST_FORK_CODE_HASH => Ok(Some(config)),
+        hash => Err(failure(&format!("unexpected NativeOracle runtime hash {hash}"))),
     }
-    if parent < config.timestamp {
-        return Ok(Some(config))
-    }
-    check_installed_code(db, config)?;
-    Ok(None)
 }
 
+/// Writes use the current block's execution state. On any error the executor
+/// must discard the block and re-execute from the parent state.
+///
 /// Calls use revm's fixed system-call gas budget, no normal transaction validation,
 /// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
-pub(crate) fn install_at_crossing<DB: Database + DatabaseCommit>(
+pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
     config: &DeltaConfig,
     env: EvmEnv,
@@ -139,14 +146,13 @@ pub(crate) fn install_at_crossing<DB: Database + DatabaseCommit>(
     let timestamp: u64 = env.block_env.timestamp.saturating_to();
     let native = check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH)?;
     check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
-    let mut overlay = InstallationOverlay { base: db, changes: EvmState::default() };
-    let before = configuration(&mut overlay, &env, config)?;
+    let before = configuration(db, &env, config)?;
     if !before.is_empty() {
         return Err(failure("expected empty Testnet Bridge configuration"))
     }
-    install_receiver(&mut overlay, config)?;
-    if query(&mut overlay, &env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
-        query(&mut overlay, &env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
+    install_receiver(db, config)?;
+    if query(db, &env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
+        query(db, &env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
     {
         return Err(failure("Receiver trust does not match installation inputs"))
     }
@@ -157,9 +163,9 @@ pub(crate) fn install_at_crossing<DB: Database + DatabaseCommit>(
         ..native
     });
     replacement.mark_touch();
-    overlay.commit(core::iter::once((NATIVE_ORACLE_ADDRESS, replacement)).collect());
+    db.commit(core::iter::once((NATIVE_ORACLE_ADDRESS, replacement)).collect());
     mutate(
-        &mut overlay,
+        db,
         &env,
         ORACLE_TASK_CONFIG_ADDRESS,
         setTaskCall {
@@ -170,20 +176,18 @@ pub(crate) fn install_at_crossing<DB: Database + DatabaseCommit>(
         },
     )?;
     mutate(
-        &mut overlay,
+        db,
         &env,
         NATIVE_ORACLE_ADDRESS,
         setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
     )?;
-    let after = configuration(&mut overlay, &env, config)?;
-    check_installed_code(&mut overlay, config)?;
+    let after = configuration(db, &env, config)?;
+    check_installed_code(db, config)?;
     if !after.matches(config, timestamp) ||
         after.other_source_types().ne(before.other_source_types())
     {
         return Err(failure("installation postconditions failed"))
     }
-    let changes = overlay.changes;
-    db.commit(changes);
     tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
         source_id = ?config.source_id, task_name = ?config.task_name,
         fork = "Delta", action = "installed", execution_path, "oracle_task_install_applied");
@@ -206,14 +210,14 @@ fn checked_receiver_runtime(config: &DeltaConfig) -> Result<Bytes, BlockExecutio
     Ok(runtime)
 }
 
-/// Stage only an absent or unused empty-code account. A prefunding transfer must
+/// Install only on an absent or unused empty-code account. A prefunding transfer must
 /// not prevent activation, and existing account fields/storage must survive.
-fn install_receiver<DB: Database>(
-    overlay: &mut InstallationOverlay<'_, DB>,
+fn install_receiver<DB: Database + DatabaseCommit>(
+    db: &mut DB,
     config: &DeltaConfig,
 ) -> Result<(), BlockExecutionError> {
     let runtime = checked_receiver_runtime(config)?;
-    let previous = overlay.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
+    let previous = db.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
     if previous.as_ref().is_some_and(|info| {
         info.nonce != 0 || (info.code_hash != B256::ZERO && info.code_hash != keccak256([]))
     }) {
@@ -230,7 +234,7 @@ fn install_receiver<DB: Database>(
     if created {
         receiver.status |= AccountStatus::Created;
     }
-    overlay.commit(core::iter::once((BRIDGE_RECEIVER, receiver)).collect());
+    db.commit(core::iter::once((BRIDGE_RECEIVER, receiver)).collect());
     Ok(())
 }
 
@@ -252,80 +256,8 @@ fn check_code<DB: Database>(
     Ok(info)
 }
 
-/// Reads pass through to the execution cache; runtime and setter diffs commit together.
-struct InstallationOverlay<'a, DB> {
-    base: &'a mut DB,
-    changes: EvmState,
-}
-
-impl<DB> core::fmt::Debug for InstallationOverlay<'_, DB> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("InstallationOverlay")
-            .field("changes", &self.changes)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<DB: Database> Database for InstallationOverlay<'_, DB> {
-    type Error = DB::Error;
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        if let Some(account) = self.changes.get(&address) {
-            return Ok(Some(account.info.clone()))
-        }
-        self.base.basic(address)
-    }
-    fn code_by_hash(&mut self, hash: B256) -> Result<Bytecode, Self::Error> {
-        if let Some(code) = self.changes.values().find_map(|account| {
-            if account.info.code_hash == hash {
-                account.info.code.clone()
-            } else {
-                None
-            }
-        }) {
-            return Ok(code)
-        }
-        self.base.code_by_hash(hash)
-    }
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        if let Some(slot) =
-            self.changes.get(&address).and_then(|account| account.storage.get(&index))
-        {
-            return Ok(slot.present_value)
-        }
-        self.base.storage(address, index)
-    }
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.base.block_hash(number)
-    }
-}
-
-impl<DB> DatabaseCommit for InstallationOverlay<'_, DB> {
-    fn commit(&mut self, state: EvmState) {
-        for (address, mut account) in state {
-            if !account.is_touched() {
-                continue
-            }
-            account.storage.retain(|_, slot| slot.is_changed());
-            if let Some(previous) = self.changes.get_mut(&address) {
-                previous.info = account.info;
-                for (key, slot) in account.storage {
-                    if let Some(original) = previous.storage.get_mut(&key) {
-                        // The second call's original value is the first call's post-state.
-                        // Keep the base original value for the single final commit.
-                        original.present_value = slot.present_value;
-                    } else {
-                        previous.storage.insert(key, slot);
-                    }
-                }
-            } else {
-                self.changes.insert(address, account);
-            }
-        }
-    }
-}
-
-fn system_call<DB: Database, C: SolCall>(
-    db: &mut InstallationOverlay<'_, DB>,
+fn system_call<DB: alloy_evm::Database, C: SolCall>(
+    db: &mut DB,
     env: &EvmEnv,
     address: Address,
     call: C,
@@ -341,8 +273,8 @@ fn system_call<DB: Database, C: SolCall>(
     Ok((output, result.state))
 }
 
-fn query<DB: Database, C: SolCall>(
-    db: &mut InstallationOverlay<'_, DB>,
+fn query<DB: alloy_evm::Database, C: SolCall>(
+    db: &mut DB,
     env: &EvmEnv,
     address: Address,
     call: C,
@@ -351,8 +283,8 @@ fn query<DB: Database, C: SolCall>(
     C::abi_decode_returns_validate(&output).map_err(BlockExecutionError::other)
 }
 
-fn mutate<DB: Database, C: SolCall>(
-    db: &mut InstallationOverlay<'_, DB>,
+fn mutate<DB: alloy_evm::Database + DatabaseCommit, C: SolCall>(
+    db: &mut DB,
     env: &EvmEnv,
     address: Address,
     call: C,
@@ -396,8 +328,8 @@ impl Configuration {
     }
 }
 
-fn configuration<DB: Database>(
-    db: &mut InstallationOverlay<'_, DB>,
+fn configuration<DB: alloy_evm::Database>(
+    db: &mut DB,
     env: &EvmEnv,
     config: &DeltaConfig,
 ) -> Result<Configuration, BlockExecutionError> {

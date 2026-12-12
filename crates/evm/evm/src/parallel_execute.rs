@@ -29,17 +29,6 @@ pub trait ParallelExecutor {
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>;
 
-    /// Execute one block with its parent's timestamp and return that block's state changes.
-    /// Executors without timestamp-based transitions can use the standard path.
-    fn execute_with_parent_timestamp(
-        &mut self,
-        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
-        _parent_timestamp: u64,
-    ) -> Result<BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
-    {
-        self.execute(block)
-    }
-
     /// Takes the `BundleState` changeset from the State, replacing it with an empty one.
     fn take_bundle(&mut self) -> BundleState;
 

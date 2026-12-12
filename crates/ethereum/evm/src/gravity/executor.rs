@@ -121,8 +121,6 @@ impl BlockExecutorFactory for GravityBlockExecutorFactory {
             chain_block: ctx.chain_block,
             reader: self.reader.as_ref(),
             epoch_change: false,
-            parent_timestamp: None,
-            installation: None,
         }
     }
 }
@@ -134,8 +132,8 @@ impl BlockExecutorFactory for GravityBlockExecutorFactory {
 ///
 /// - **A committed chain block** ([`GravityBlockExecutionCtx::chain_block`]) gets every step the
 ///   pipe applied to it, including the one-shot hardfork changes: the Prague `HISTORY_STORAGE`
-///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma migration, and the epoch-change
-///   handling.
+///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma and Delta migrations, and the
+///   epoch-change handling.
 /// - **A set of user transactions** only gets the steps of the forks active at its timestamp: the
 ///   EIP-2935/EIP-4788 system calls and the Ethereum post-execution changes. It is not chain
 ///   history, so there is no one-shot change to reproduce.
@@ -147,8 +145,6 @@ pub struct GravityBlockExecutor<'a, E> {
     /// Whether the chain block changed the epoch. The pipe runs no block-level step on such a
     /// block besides the one-shot hardfork changes.
     epoch_change: bool,
-    parent_timestamp: Option<u64>,
-    installation: Option<reth_chainspec::DeltaConfig>,
 }
 
 impl<E> GravityBlockExecutor<'_, E>
@@ -167,11 +163,8 @@ where
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
-        // All three activation checks use the same canonical parent.
-        self.installation =
-            reth_chainspec::delta_config(chain_spec).map_err(BlockExecutionError::msg)?;
-        if self.installation.as_ref().is_none_or(|c| timestamp < c.timestamp) &&
-            !chain_spec.is_prague_active_at_timestamp(timestamp) &&
+        // A block before both forks cannot activate either; skip reading the parent header.
+        if !chain_spec.is_prague_active_at_timestamp(timestamp) &&
             !chain_spec
                 .gravity_hardforks()
                 .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp)
@@ -189,7 +182,6 @@ where
                     "parent header {parent_hash} of block {number} not found"
                 ))
             })?;
-        self.parent_timestamp = Some(parent_timestamp);
         let mut state = DbHardforkState(self.inner.evm.db_mut());
         eip_2935::apply_state_changes_for_block(
             &mut state,
@@ -348,11 +340,7 @@ where
 
         let number = self.block_number();
         let timestamp = self.block_timestamp();
-        let run_gamma = !self.epoch_change &&
-            self.inner
-                .spec
-                .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp);
+        let spec = self.inner.spec.as_ref();
         // Epoch blocks skip Ethereum post-execution, but can still cross the installation time.
         let (mut evm, result) = if self.epoch_change {
             (
@@ -367,16 +355,11 @@ where
         } else {
             self.inner.finish()?
         };
-        if let Some(config) = delta::prepare_post_block(
-            evm.db_mut(),
-            self.installation.as_ref(),
-            self.parent_timestamp,
-            number,
-            timestamp,
-            run_gamma,
-        )? {
+        if let Some(config) =
+            delta::prepare_post_block(evm.db_mut(), spec, number, timestamp, self.epoch_change)?
+        {
             let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
-            delta::install_at_crossing(evm.db_mut(), config, env, number, "rpc-committed-replay")?;
+            delta::install_bridge(evm.db_mut(), config, env, number, "rpc-committed-replay")?;
         }
         Ok((evm, result))
     }
@@ -397,13 +380,12 @@ where
 #[cfg(test)]
 mod oracle_task_install_tests {
     use super::*;
-    use crate::hardfork::delta::tests::{assert_installed, env, pre_gamma_db, seeded_db, spec};
+    use crate::hardfork::delta::tests::{assert_installed, env, seeded_db, spec};
     use alloy_evm::EvmFactory;
     use alloy_primitives::{Address, Bytes, Log, LogData, U256};
     use alloy_sol_types::SolEvent;
     use reth_chainspec::gravity_system_contracts::{NewEpochEvent, RECONFIGURATION_ADDR};
     use reth_storage_errors::provider::ProviderResult;
-    use revm::database::{CacheDB, EmptyDB};
 
     #[derive(Debug)]
     struct Reader {
@@ -477,32 +459,16 @@ mod oracle_task_install_tests {
     #[test]
     fn oracle_task_install_rpc_committed_normal_and_epoch_finish_install_identically() {
         for epoch in [false, true] {
-            assert_rpc_installation(seeded_db(), epoch, 99);
+            assert_rpc_installation(epoch);
         }
     }
 
-    #[test]
-    fn oracle_task_install_rpc_rejects_crossing_both_forks_or_installing_late() {
-        for epoch in [false, true] {
-            for (parent, db) in [(9, pre_gamma_db()), (100, seeded_db())] {
-                let factory = GravityBlockExecutorFactory::new(
-                    spec(),
-                    Arc::new(Reader { reads: Default::default(), epoch, parent: Some(parent) }),
-                );
-                let evm = factory.evm_factory().create_evm(db, env(101));
-                let mut executor = factory.create_executor(evm, ctx(true));
-                executor.apply_pre_execution_changes().unwrap();
-                assert!(executor.finish().is_err());
-            }
-        }
-    }
-
-    fn assert_rpc_installation(db: CacheDB<EmptyDB>, epoch: bool, parent: u64) {
+    fn assert_rpc_installation(epoch: bool) {
         let factory = GravityBlockExecutorFactory::new(
             spec(),
-            Arc::new(Reader { reads: Default::default(), epoch, parent: Some(parent) }),
+            Arc::new(Reader { reads: Default::default(), epoch, parent: Some(99) }),
         );
-        let evm = factory.evm_factory().create_evm(db, env(100));
+        let evm = factory.evm_factory().create_evm(seeded_db(), env(100));
         let mut executor = factory.create_executor(evm, ctx(true));
         executor.apply_pre_execution_changes().unwrap();
         assert_eq!(executor.epoch_change, epoch, "exercise the actual early-return branch");
@@ -523,24 +489,10 @@ mod oracle_task_install_tests {
     }
 
     #[test]
-    fn oracle_task_install_rpc_missing_parent_and_malformed_config_reject_before_mutation() {
+    fn oracle_task_install_rpc_preserves_prague_parent_check() {
         let factory = GravityBlockExecutorFactory::new(
             spec(),
             Arc::new(Reader { reads: Default::default(), epoch: false, parent: None }),
-        );
-        let evm = factory.evm_factory().create_evm(seeded_db(), env(100));
-        let mut executor = factory.create_executor(evm, ctx(true));
-        assert!(executor.apply_pre_execution_changes().is_err());
-        assert_eq!(executor.evm_mut().db_mut().basic(SYSTEM_CALLER).unwrap(), None);
-        let mut invalid = (*spec()).clone();
-        invalid
-            .genesis
-            .config
-            .extra_fields
-            .insert("oracleTaskInstallTime".into(), serde_json::json!("100"));
-        let factory = GravityBlockExecutorFactory::new(
-            Arc::new(invalid),
-            Arc::new(Reader { reads: Default::default(), epoch: false, parent: Some(99) }),
         );
         let evm = factory.evm_factory().create_evm(seeded_db(), env(100));
         let mut executor = factory.create_executor(evm, ctx(true));

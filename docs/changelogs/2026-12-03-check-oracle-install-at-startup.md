@@ -12,7 +12,7 @@ The [Bridge hardfork](2026-10-15-install-bridge-receiver.md) installs its state 
 
 ## 3. Design
 
-Share the frozen Receiver validation between startup and installation. Check NativeOracle, OracleTaskConfig and the Receiver, using the post-state of the recovered execution block. The activation boundary, block execution rules and governance-managed settings retain their existing semantics.
+Share the frozen Receiver validation between startup and installation. Check NativeOracle, OracleTaskConfig and the Receiver, using the post-state of the recovered execution block. Subsequent blocks use only the NativeOracle version. Recovery must reject a stale Gamma checkpoint before execution can install late.
 
 ## 4. Implementation
 
