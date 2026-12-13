@@ -1,4 +1,4 @@
-//! TestnetPostGamma installs the Testnet Bridge after Gamma. The genesis keys remain
+//! `TestnetPostGamma` installs the Testnet Bridge after Gamma. The genesis keys remain
 //! `oracleTaskInstallTime` and `oracleTaskInstall` for existing deployments.
 
 use crate::{EthChainSpec, LONGEVITY_TESTNET_CHAIN_ID};
@@ -26,7 +26,7 @@ pub struct TestnetPostGammaConfig {
 /// Parse explicit inputs without silently disabling malformed present keys.
 ///
 /// `From<Genesis>` remains infallible. The SDK rejects invalid inputs at startup.
-/// Execution only needs the full configuration on the TestnetPostGamma activation block.
+/// Execution only needs the full configuration on the `TestnetPostGamma` activation block.
 pub fn testnet_post_gamma_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<Option<TestnetPostGammaConfig>, String> {

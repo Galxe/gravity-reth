@@ -1,5 +1,6 @@
-//! TestnetPostGamma installs the missing Testnet Bridge before the activation block’s metadata and
-//! transactions. Historical Gamma and its deployed bytecode are independent of TestnetPostGamma.
+//! `TestnetPostGamma` installs the missing Testnet Bridge before the activation block’s metadata
+//! and transactions. Historical Gamma and its deployed bytecode are independent of
+//! `TestnetPostGamma`.
 
 use super::gamma::{
     NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,

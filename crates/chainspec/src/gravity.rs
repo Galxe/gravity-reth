@@ -60,7 +60,7 @@ hardfork!(
     }
 );
 
-/// Longevity Testnet chain id. Gates TestnetPostGamma and both owner fixes.
+/// Longevity Testnet chain id. Gates `TestnetPostGamma` and both owner fixes.
 pub const LONGEVITY_TESTNET_CHAIN_ID: u64 = 7_771_625;
 
 /// Canonical sender address of every Gravity protocol-injected system transaction

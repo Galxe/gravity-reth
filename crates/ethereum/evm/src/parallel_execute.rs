@@ -106,7 +106,7 @@ where
         }
     }
 
-    /// Apply TestnetPostGamma in the live pipe before any protocol transaction.
+    /// Apply `TestnetPostGamma` in the live pipe before any protocol transaction.
     pub fn apply_testnet_post_gamma(
         &mut self,
         env: &EvmEnv,

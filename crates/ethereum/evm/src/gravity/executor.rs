@@ -132,7 +132,7 @@ impl BlockExecutorFactory for GravityBlockExecutorFactory {
 ///
 /// - **A committed chain block** ([`GravityBlockExecutionCtx::chain_block`]) gets every step the
 ///   pipe applied to it, including the one-shot hardfork changes: the Prague `HISTORY_STORAGE`
-///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma and TestnetPostGamma
+///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma and `TestnetPostGamma`
 ///   migrations, and the epoch-change handling.
 /// - **A set of user transactions** only gets the steps of the forks active at its timestamp: the
 ///   EIP-2935/EIP-4788 system calls and the Ethereum post-execution changes. It is not chain
@@ -159,7 +159,7 @@ where
         self.inner.evm.block().timestamp().saturating_to()
     }
 
-    /// Applies Prague, Alpha and TestnetPostGamma activation-block changes, in the pipe's order.
+    /// Applies Prague, Alpha and `TestnetPostGamma` activation-block changes, in the pipe's order.
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();

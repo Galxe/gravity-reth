@@ -67,7 +67,7 @@ const UPGRADES: [CodeUpgrade; 2] = [
     },
 ];
 
-/// Stop Gamma's block-end check when TestnetPostGamma replaces `NativeOracle` at block start.
+/// Stop Gamma's block-end check when `TestnetPostGamma` replaces `NativeOracle` at block start.
 pub(crate) fn should_apply(spec: &impl EthChainSpec, timestamp: u64) -> bool {
     let forks = spec.gravity_hardforks();
     forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&

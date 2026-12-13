@@ -1,4 +1,4 @@
-//! TestnetPostGamma before metadata and the first user transaction in the canonical pipe.
+//! `TestnetPostGamma` before metadata and the first user transaction in the canonical pipe.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
 use alloy_consensus::TxEip1559;

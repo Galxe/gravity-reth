@@ -517,7 +517,7 @@ fn empty_block(
 fn oracle_task_install_reads_current_grevm_cache() {
     let spec = spec();
     let config = EthEvmConfig::new(spec.clone());
-    let mut executor = GrevmExecutor::new(spec.clone(), &config, seeded_db());
+    let mut executor = GrevmExecutor::new(spec, &config, seeded_db());
     let mut cached = Account::from(executor.basic(NATIVE_ORACLE_ADDRESS).unwrap().unwrap());
     cached.mark_touch();
     let default_slot = U256::from_be_bytes(keccak256((U256::ZERO, U256::from(2)).abi_encode()).0);
@@ -600,7 +600,7 @@ fn oracle_task_install_discards_failed_block_and_replays_from_parent() {
 fn oracle_task_install_grevm_empty_block_boundary() {
     let spec = spec();
     let config = EthEvmConfig::new(spec.clone());
-    let mut executor = GrevmExecutor::new(spec.clone(), &config, seeded_db());
+    let mut executor = GrevmExecutor::new(spec, &config, seeded_db());
     executor.apply_testnet_post_gamma(&env(T), T - 1, 73).unwrap();
     let installed = executor.execute(&empty_block(73, T)).unwrap();
     let result = installed.result;
