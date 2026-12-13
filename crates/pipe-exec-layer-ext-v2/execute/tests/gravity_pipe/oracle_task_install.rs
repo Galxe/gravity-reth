@@ -1,4 +1,4 @@
-//! Testnet Delta before metadata and the first user transaction in the canonical pipe.
+//! TestnetPostGamma before metadata and the first user transaction in the canonical pipe.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
 use alloy_consensus::TxEip1559;
@@ -97,7 +97,7 @@ fn oracle_task_install_canonical_pipe_epoch_boundary() {
 }
 
 #[test]
-fn oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_delta() {
+fn oracle_task_install_canonical_pipe_epoch_boundary_jumps_over_testnet_post_gamma() {
     run_boundary_case(true, None);
 }
 
@@ -127,7 +127,7 @@ fn oracle_task_install_canonical_pipe_first_user_transaction() {
     run_boundary_case(false, Some(tx));
 }
 
-fn run_boundary_case(jump_over_delta: bool, user: Option<node::SignedTx>) {
+fn run_boundary_case(skip_activation_second: bool, user: Option<node::SignedTx>) {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let install_time = start + 3;
     let mut genesis: serde_json::Value =
@@ -138,7 +138,7 @@ fn run_boundary_case(jump_over_delta: bool, user: Option<node::SignedTx>) {
     }
     genesis["config"]["gammaTime"] = json!(start + 1);
     genesis["config"]["oracleTaskInstallTime"] =
-        json!(if jump_over_delta { install_time - 1 } else { install_time });
+        json!(if skip_activation_second { install_time - 1 } else { install_time });
     genesis["config"]["oracleTaskInstall"] = json!({
         "sourceId": "0x1", "taskName": B256::repeat_byte(1),
         "taskConfig": "0x616263", "receiverCodeHash": keccak256(receiver_runtime()),
@@ -159,8 +159,8 @@ fn run_boundary_case(jump_over_delta: bool, user: Option<node::SignedTx>) {
     let data_dir = if let Some(tx) = &user {
         genesis["alloc"][format!("{:#x}", tx.sender)] = json!({ "balance": "0xde0b6b3a7640000" });
         "data/oracle_task_install_first_user"
-    } else if jump_over_delta {
-        "data/oracle_task_install_epoch_jump_over_delta"
+    } else if skip_activation_second {
+        "data/oracle_task_install_epoch_skip_activation_second"
     } else {
         "data/oracle_task_install_epoch"
     };
@@ -258,7 +258,7 @@ async fn run_boundary(
         assert_eq!(
             chain.storage(BLOCK_ADDR, OBSERVED_RECEIVER, activation.number),
             keccak256(receiver_runtime()),
-            "Delta must be visible to onBlockStart"
+            "TestnetPostGamma must be visible to onBlockStart"
         );
         assert_eq!(chain.code(RECEIVER, activation.number), receiver_runtime());
         assert_eq!(read(&chain, RECEIVER, trustedBridgeCall {}, activation.number), BRIDGE);

@@ -1,7 +1,7 @@
 //! Parallel EVM executor using Grevm
 
 use crate::{
-    hardfork::{delta, gamma},
+    hardfork::{gamma, testnet_post_gamma},
     RethReceiptBuilder,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -106,18 +106,20 @@ where
         }
     }
 
-    /// Apply Delta in the live pipe before any protocol transaction.
-    pub fn apply_delta(
+    /// Apply TestnetPostGamma in the live pipe before any protocol transaction.
+    pub fn apply_testnet_post_gamma(
         &mut self,
         env: &EvmEnv,
         parent_timestamp: u64,
         block_number: u64,
     ) -> Result<(), BlockExecutionError> {
         let timestamp = env.block_env.timestamp.saturating_to();
-        if let Some(config) =
-            delta::activation_config(self.chain_spec.as_ref(), timestamp, parent_timestamp)?
-        {
-            delta::install_bridge(
+        if let Some(config) = testnet_post_gamma::activation_config(
+            self.chain_spec.as_ref(),
+            timestamp,
+            parent_timestamp,
+        )? {
+            testnet_post_gamma::install_bridge(
                 self.state.as_mut().unwrap(),
                 &config,
                 env,

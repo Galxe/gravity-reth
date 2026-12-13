@@ -1,5 +1,5 @@
-//! Delta installs the missing Testnet Bridge before the activation block’s metadata and
-//! transactions. Historical Gamma and its deployed bytecode are independent of Delta.
+//! TestnetPostGamma installs the missing Testnet Bridge before the activation block’s metadata and
+//! transactions. Historical Gamma and its deployed bytecode are independent of TestnetPostGamma.
 
 use super::gamma::{
     NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
@@ -10,7 +10,8 @@ use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall};
 use reth_chainspec::{
-    delta_config, DeltaConfig, EthChainSpec, GravityHardfork, LONGEVITY_TESTNET_CHAIN_ID,
+    testnet_post_gamma_config, EthChainSpec, GravityHardfork, TestnetPostGammaConfig,
+    LONGEVITY_TESTNET_CHAIN_ID,
 };
 use reth_evm::execute::BlockExecutionError;
 use revm::{
@@ -65,31 +66,15 @@ sol! {
 pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<(), BlockExecutionError> {
-    if let Some(config) = delta_config(spec).map_err(BlockExecutionError::msg)? {
+    if let Some(config) = testnet_post_gamma_config(spec).map_err(BlockExecutionError::msg)? {
         checked_receiver_runtime(&config)?;
     }
     Ok(())
 }
 
-/// Check the installed runtimes in the persisted post-state of the recovered block.
-pub fn validate_recovered_runtime<DB: Database, S: EthChainSpec + ?Sized>(
-    db: &mut DB,
-    spec: &S,
-    recovered_timestamp: u64,
-) -> Result<(), BlockExecutionError> {
-    let Some(config) = delta_config(spec)
-        .map_err(BlockExecutionError::msg)?
-        .filter(|config| recovered_timestamp >= config.timestamp)
-    else {
-        return Ok(())
-    };
-    check_installed_code(db, &config)
-}
-
-// Governance may edit task bytes or change the callback after installation.
 fn check_installed_code<DB: Database>(
     db: &mut DB,
-    config: &DeltaConfig,
+    config: &TestnetPostGammaConfig,
 ) -> Result<(), BlockExecutionError> {
     check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
     check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
@@ -102,16 +87,16 @@ pub(crate) fn activation_config(
     spec: &impl EthChainSpec,
     timestamp: u64,
     parent_timestamp: u64,
-) -> Result<Option<DeltaConfig>, BlockExecutionError> {
+) -> Result<Option<TestnetPostGammaConfig>, BlockExecutionError> {
     if spec.chain_id() != LONGEVITY_TESTNET_CHAIN_ID ||
         !spec
             .gravity_hardforks()
-            .fork(GravityHardfork::Delta)
+            .fork(GravityHardfork::TestnetPostGamma)
             .transitions_at_timestamp(timestamp, parent_timestamp)
     {
         return Ok(None)
     }
-    let config = delta_config(spec)
+    let config = testnet_post_gamma_config(spec)
         .map_err(BlockExecutionError::msg)?
         .ok_or_else(|| failure("scheduled without installation inputs"))?;
     Ok(Some(config))
@@ -124,7 +109,7 @@ pub(crate) fn activation_config(
 /// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
 pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
-    config: &DeltaConfig,
+    config: &TestnetPostGammaConfig,
     env: &EvmEnv,
     block_number: u64,
     execution_path: &'static str,
@@ -193,15 +178,15 @@ pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
     }
     tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
         source_id = ?config.source_id, task_name = ?config.task_name,
-        fork = "Delta", action = "installed", execution_path, "oracle_task_install_applied");
+        fork = "TestnetPostGamma", action = "installed", execution_path, "oracle_task_install_applied");
     Ok(())
 }
 
 fn failure(detail: &str) -> BlockExecutionError {
-    BlockExecutionError::msg(format!("Delta: {detail}"))
+    BlockExecutionError::msg(format!("TestnetPostGamma: {detail}"))
 }
 
-fn checked_receiver_runtime(config: &DeltaConfig) -> Result<Bytes, BlockExecutionError> {
+fn checked_receiver_runtime(config: &TestnetPostGammaConfig) -> Result<Bytes, BlockExecutionError> {
     let runtime = bridge_receiver_runtime(config.source_id, config.trusted_bridge);
     let derived = keccak256(&runtime);
     if derived != config.receiver_code_hash {
@@ -217,7 +202,7 @@ fn checked_receiver_runtime(config: &DeltaConfig) -> Result<Bytes, BlockExecutio
 /// not prevent activation, and existing account fields/storage must survive.
 fn install_receiver<DB: Database + DatabaseCommit>(
     db: &mut DB,
-    config: &DeltaConfig,
+    config: &TestnetPostGammaConfig,
 ) -> Result<(), BlockExecutionError> {
     let runtime = checked_receiver_runtime(config)?;
     let previous = db.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;

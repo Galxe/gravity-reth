@@ -1280,7 +1280,7 @@ impl<Storage: GravityStorage> Core<Storage> {
 
         // Metadata and epoch reconfiguration must see the installed Bridge.
         executor
-            .apply_delta(&evm_env, parent_header.timestamp, block_number)
+            .apply_testnet_post_gamma(&evm_env, parent_header.timestamp, block_number)
             .unwrap_or_else(|error| panic!("{error}"));
 
         // Gravity Alpha hardfork: gas-exempt system transactions (L2 —

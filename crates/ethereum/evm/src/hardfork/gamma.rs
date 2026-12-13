@@ -67,11 +67,11 @@ const UPGRADES: [CodeUpgrade; 2] = [
     },
 ];
 
-/// Delta replaces `NativeOracle` at block start. Gamma's block-end check must stop there.
+/// Stop Gamma's block-end check when TestnetPostGamma replaces `NativeOracle` at block start.
 pub(crate) fn should_apply(spec: &impl EthChainSpec, timestamp: u64) -> bool {
     let forks = spec.gravity_hardforks();
     forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
-        !forks.is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
+        !forks.is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
 }
 
 /// Apply the `Gamma` code-only migration to the current post-block state.

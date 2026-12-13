@@ -5,7 +5,7 @@ use super::{
     GravityChainReader, GravityEvm, GravityEvmFactory,
 };
 use crate::{
-    hardfork::{alpha, common::DbHardforkState, delta, eip_2935, gamma},
+    hardfork::{alpha, common::DbHardforkState, eip_2935, gamma, testnet_post_gamma},
     RethReceiptBuilder,
 };
 use alloc::{format, sync::Arc};
@@ -132,8 +132,8 @@ impl BlockExecutorFactory for GravityBlockExecutorFactory {
 ///
 /// - **A committed chain block** ([`GravityBlockExecutionCtx::chain_block`]) gets every step the
 ///   pipe applied to it, including the one-shot hardfork changes: the Prague `HISTORY_STORAGE`
-///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma and Delta migrations, and the
-///   epoch-change handling.
+///   deployment, the Alpha `SYSTEM_CALLER` balance reset, the Gamma and TestnetPostGamma
+///   migrations, and the epoch-change handling.
 /// - **A set of user transactions** only gets the steps of the forks active at its timestamp: the
 ///   EIP-2935/EIP-4788 system calls and the Ethereum post-execution changes. It is not chain
 ///   history, so there is no one-shot change to reproduce.
@@ -159,7 +159,7 @@ where
         self.inner.evm.block().timestamp().saturating_to()
     }
 
-    /// Applies Prague, Alpha and Delta activation-block changes, in the pipe's order.
+    /// Applies Prague, Alpha and TestnetPostGamma activation-block changes, in the pipe's order.
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
@@ -170,7 +170,7 @@ where
                 .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) &&
             !chain_spec
                 .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Delta, timestamp)
+                .is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
         {
             return Ok(())
         }
@@ -200,10 +200,18 @@ where
             parent_timestamp,
             number,
         )?;
-        if let Some(config) = delta::activation_config(chain_spec, timestamp, parent_timestamp)? {
+        if let Some(config) =
+            testnet_post_gamma::activation_config(chain_spec, timestamp, parent_timestamp)?
+        {
             let evm = &mut self.inner.evm;
             let env = EvmEnv { cfg_env: evm.cfg_env().clone(), block_env: evm.block().clone() };
-            delta::install_bridge(evm.db_mut(), &config, &env, number, "rpc-committed-replay")?;
+            testnet_post_gamma::install_bridge(
+                evm.db_mut(),
+                &config,
+                &env,
+                number,
+                "rpc-committed-replay",
+            )?;
         }
         Ok(())
     }
@@ -384,7 +392,7 @@ where
 #[cfg(test)]
 mod oracle_task_install_tests {
     use super::*;
-    use crate::hardfork::delta::tests::{assert_installed, env, seeded_db, spec};
+    use crate::hardfork::testnet_post_gamma::tests::{assert_installed, env, seeded_db, spec};
     use alloy_evm::EvmFactory;
     use alloy_primitives::{Address, Bytes, Log, LogData, U256};
     use alloy_sol_types::SolEvent;
@@ -461,7 +469,7 @@ mod oracle_task_install_tests {
     }
 
     #[test]
-    fn oracle_task_install_rpc_committed_normal_and_epoch_start_with_delta() {
+    fn oracle_task_install_rpc_committed_normal_and_epoch_start_with_testnet_post_gamma() {
         for epoch in [false, true] {
             assert_rpc_installation(epoch);
         }

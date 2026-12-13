@@ -1,4 +1,4 @@
-# Delta installs the Testnet Bridge
+# TestnetPostGamma installs the Testnet Bridge
 
 [Issue #131](https://github.com/Galxe/mono-grav/issues/131) covers the missing Bridge
 on Gravity Testnet (`7771625`). The [Gamma roadmap](https://github.com/Galxe/mono-grav/issues/161)
@@ -8,13 +8,13 @@ upgrade its contracts separately, preserving existing configuration and history.
 ## Activation
 
 H is the first block with `parent.timestamp < T <= block.timestamp`. H−1 retains
-historical Gamma. The ordered block pipe applies Delta just after Alpha, before
+historical Gamma. The ordered block pipe applies TestnetPostGamma just after Alpha, before
 `onBlockStart`, DKG, JWK, epoch reconfiguration and user transactions. These
 operations see the installed contracts in H, including when the epoch changes.
 
 The SDK feeds offline catch-up through the same ordered block pipe. Committed
 RPC replay uses the same crossing. Simulation skips the migration. Manual sync
-across Delta through the native Reth execution stage and ExEx backfill are
+across TestnetPostGamma through the native Reth execution stage and ExEx backfill are
 outside this rollout. From H onward Gamma's block-end hook stays inactive.
 
 ## Configuration and recovery
@@ -31,14 +31,11 @@ after genesis and `gammaTime`. The `config.oracleTaskInstall` object has five fi
 | `receiverCodeHash` | Exact nonzero runtime hash including Receiver immutables |
 | `trustedBridge` | Nonzero Sender address |
 
-Omitting both installation keys disables Delta. Other networks ignore them.
+Omitting both installation keys disables TestnetPostGamma. Other networks ignore them.
 [SDK #862](https://github.com/Galxe/gravity-sdk/pull/862) rejects malformed input
 or a Receiver hash inconsistent with the source ID and Sender at startup.
-On recovery it reads the execution header and account state in one snapshot.
-Before T a valid checkpoint can catch up normally. At or after T all three
-contract runtimes must match. A missed installation requires restoring a valid
-checkpoint or replaying from before T. Ordinary blocks never install late or
-overwrite subsequent governance edits to the task or callback.
+Only the crossing block verifies the installed runtimes. Later blocks never install
+late or overwrite governance edits. Restarts use the usual database recovery path.
 
 ## Installation
 
@@ -66,14 +63,14 @@ The pipe tests observe the Receiver from inside `onBlockStart`. The first signed
 user transaction of a normal H records the task count and default callback.
 Run the three cases separately because each starts a node with process-global
 configuration. SDK parser checks and the [four-validator acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
-cover startup rejection, restart and catch-up with the original database.
+cover malformed inputs, restart and catch-up with the original database.
 
 ```sh
 cargo test --locked -p reth-chainspec oracle_task_install
 cargo test --locked -p reth-evm-ethereum oracle_task_install
 export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld"
 unset GRETH_DISABLE_PIPE_EXECUTION
-for case in first_user_transaction epoch_boundary epoch_boundary_jumps_over_delta; do
+for case in first_user_transaction epoch_boundary epoch_boundary_jumps_over_testnet_post_gamma; do
   cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump \
     --test gravity_pipe "oracle_task_install::oracle_task_install_canonical_pipe_${case}" \
     -- --exact --test-threads=1

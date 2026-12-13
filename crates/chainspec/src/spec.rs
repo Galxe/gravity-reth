@@ -499,7 +499,7 @@ impl<H: BlockHeader> Default for ChainSpec<H> {
 impl ChainSpec {
     // Only the activation time belongs in the schedule. The SDK validates the
     // complete installation inputs at startup, including malformed timestamps.
-    fn with_delta_fork(mut self) -> Self {
+    fn with_testnet_post_gamma_fork(mut self) -> Self {
         if self.chain.id() == crate::LONGEVITY_TESTNET_CHAIN_ID &&
             let Some(time) = self
                 .genesis
@@ -508,7 +508,8 @@ impl ChainSpec {
                 .get("oracleTaskInstallTime")
                 .and_then(serde_json::Value::as_u64)
         {
-            self.gravity_hardforks.insert(GravityHardfork::Delta, ForkCondition::Timestamp(time));
+            self.gravity_hardforks
+                .insert(GravityHardfork::TestnetPostGamma, ForkCondition::Timestamp(time));
         }
         self
     }
@@ -1056,7 +1057,7 @@ impl From<Genesis> for ChainSpec {
             gravity_min_base_fee_activation_block,
             ..Default::default()
         }
-        .with_delta_fork()
+        .with_testnet_post_gamma_fork()
     }
 }
 
@@ -1357,7 +1358,7 @@ impl ChainSpecBuilder {
             deposit_contract: None,
             ..Default::default()
         }
-        .with_delta_fork()
+        .with_testnet_post_gamma_fork()
     }
 }
 

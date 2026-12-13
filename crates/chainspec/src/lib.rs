@@ -16,7 +16,6 @@ mod constants;
 pub use constants::*;
 
 mod api;
-mod delta;
 /// Gravity-specific hardforks module.
 mod gravity;
 pub mod gravity_system_contracts;
@@ -24,6 +23,7 @@ pub mod gravity_system_contracts;
 mod info;
 /// The chain spec module.
 mod spec;
+mod testnet_post_gamma;
 
 pub use alloy_chains::{Chain, ChainKind, NamedChain};
 /// Re-export for convenience
@@ -31,7 +31,6 @@ pub use reth_ethereum_forks::*;
 
 pub use alloy_evm::EvmLimitParams;
 pub use api::EthChainSpec;
-pub use delta::{delta_config, DeltaConfig};
 pub use gravity::{
     is_block_gas_last_gate_active, is_eip7702_lockdown_active, is_gravity_system_caller,
     is_system_tx_gas_exempt, system_txs_form_head_prefix, GravityHardfork,
@@ -45,6 +44,7 @@ pub use spec::{
     BaseFeeParams, BaseFeeParamsKind, ChainSpec, ChainSpecBuilder, ChainSpecProvider,
     DepositContract, ForkBaseFeeParams, DEV, HOLESKY, HOODI, MAINNET, SEPOLIA,
 };
+pub use testnet_post_gamma::{testnet_post_gamma_config, TestnetPostGammaConfig};
 
 use reth_primitives_traits::sync::OnceLock;
 

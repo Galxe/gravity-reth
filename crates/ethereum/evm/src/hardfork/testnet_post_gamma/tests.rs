@@ -44,28 +44,6 @@ fn oracle_task_install_startup_rejects_stale_receiver_hash() {
     assert!(error.contains("receiverCodeHash mismatch"), "{error}");
 }
 
-#[test]
-fn oracle_task_install_recovery_checks_runtimes_after_activation() {
-    let spec = spec();
-    let mut db = seeded_db();
-    validate_recovered_runtime(&mut db, &spec, T - 1).unwrap();
-
-    let error = validate_recovered_runtime(&mut db, &spec, T).unwrap_err().to_string();
-    assert!(error.contains(&NATIVE_ORACLE_ADDRESS.to_string()), "{error}");
-
-    install(&mut db, &spec, env(T), T - 1).unwrap();
-    validate_recovered_runtime(&mut db, &spec, T).unwrap();
-
-    for address in [ORACLE_TASK_CONFIG_ADDRESS, BRIDGE_RECEIVER] {
-        let account = db.cache.accounts.remove(&address).unwrap();
-        // Only the crossing installs. Recovery still checks all installed runtimes.
-        install(&mut db, &spec, env(T + 1), T).unwrap();
-        let error = validate_recovered_runtime(&mut db, &spec, T + 1).unwrap_err().to_string();
-        assert!(error.contains(&address.to_string()), "{error}");
-        db.cache.accounts.insert(address, account);
-    }
-}
-
 fn install<DB: alloy_evm::Database + DatabaseCommit>(
     db: &mut DB,
     spec: &ChainSpec,
@@ -73,8 +51,8 @@ fn install<DB: alloy_evm::Database + DatabaseCommit>(
     parent_timestamp: u64,
 ) -> Result<(), BlockExecutionError> {
     let timestamp = env.block_env.timestamp.saturating_to();
-    if let Some(delta) = activation_config(spec, timestamp, parent_timestamp)? {
-        install_bridge(db, &delta, &env, 73, "unit-test")?;
+    if let Some(config) = activation_config(spec, timestamp, parent_timestamp)? {
+        install_bridge(db, &config, &env, 73, "unit-test")?;
     }
     Ok(())
 }
@@ -235,7 +213,7 @@ fn oracle_task_install_receiver_immutables_and_prefunded_account_are_preserved()
     assert_eq!(receiver.account_id, original.account_id);
     assert_eq!(receiver.nonce, 1);
     assert_eq!(db.storage(BRIDGE_RECEIVER, U256::from(8)).unwrap(), U256::from(99));
-    let config = &delta_config(&spec).unwrap().unwrap();
+    let config = &testnet_post_gamma_config(&spec).unwrap().unwrap();
     assert_eq!(query(&mut db, &env(T), BRIDGE_RECEIVER, trustedBridgeCall {}).unwrap(), BRIDGE);
     assert_eq!(
         query(&mut db, &env(T), BRIDGE_RECEIVER, trustedSourceIdCall {}).unwrap(),
@@ -378,9 +356,9 @@ fn oracle_task_install_actual_setters_discovery_and_caller_preservation() {
 }
 
 #[test]
-fn oracle_task_install_keeps_later_governance_edits_on_execution_and_recovery() {
+fn oracle_task_install_keeps_later_governance_edits() {
     let spec = spec();
-    let config = &delta_config(&spec).unwrap().unwrap();
+    let config = &testnet_post_gamma_config(&spec).unwrap().unwrap();
     let mut db = seeded_db();
     install(&mut db, &spec, env(T), T - 1).unwrap();
     mutate(
@@ -403,7 +381,6 @@ fn oracle_task_install_keeps_later_governance_edits_on_execution_and_recovery() 
     )
     .unwrap();
     install(&mut db, &spec, env(T + 10), T + 9).unwrap();
-    validate_recovered_runtime(&mut db, &spec, T + 10).unwrap();
     let edited = bridge_task(&mut db);
     assert_eq!(edited.config.as_ref(), b"edited");
     assert_eq!(default_callback(&mut db), GOVERNANCE);
@@ -448,7 +425,7 @@ fn oracle_task_install_rejects_unknown_or_premature_code() {
 #[test]
 fn oracle_task_install_rejects_existing_task_or_specialized_callback() {
     let spec = spec();
-    let config = &delta_config(&spec).unwrap().unwrap();
+    let config = &testnet_post_gamma_config(&spec).unwrap().unwrap();
     let mut db = seeded_db();
     mutate(
         &mut db,
@@ -551,7 +528,7 @@ fn oracle_task_install_reads_current_grevm_cache() {
     executor
         .apply_state_change(core::iter::once((NATIVE_ORACLE_ADDRESS, cached)).collect())
         .unwrap();
-    assert!(executor.apply_delta(&env(T), T - 1, 73).is_err());
+    assert!(executor.apply_testnet_post_gamma(&env(T), T - 1, 73).is_err());
     let bundle = executor.take_bundle();
     assert!(
         !bundle.state.contains_key(&ORACLE_TASK_CONFIG_ADDRESS),
@@ -608,7 +585,7 @@ fn oracle_task_install_discards_failed_block_and_replays_from_parent() {
     let mut block = FailSecondSetter { inner: CacheDB::new(&parent) };
     let error = install(&mut block, &spec, env(T), T - 1).unwrap_err();
     assert!(error.to_string().contains("second setter injected"), "{error}");
-    let config = &delta_config(&spec).unwrap().unwrap();
+    let config = &testnet_post_gamma_config(&spec).unwrap().unwrap();
     assert_eq!(bridge_task(&mut block.inner).config, config.task_config);
     assert_eq!(default_callback(&mut block.inner), Address::ZERO);
     drop(block);
@@ -624,7 +601,7 @@ fn oracle_task_install_grevm_empty_block_boundary() {
     let spec = spec();
     let config = EthEvmConfig::new(spec.clone());
     let mut executor = GrevmExecutor::new(spec.clone(), &config, seeded_db());
-    executor.apply_delta(&env(T), T - 1, 73).unwrap();
+    executor.apply_testnet_post_gamma(&env(T), T - 1, 73).unwrap();
     let installed = executor.execute(&empty_block(73, T)).unwrap();
     let result = installed.result;
     assert!(result.receipts.is_empty());

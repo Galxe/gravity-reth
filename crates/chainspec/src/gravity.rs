@@ -56,11 +56,11 @@ hardfork!(
         TestnetOwnerFixV2,
         /// Testnet Bridge installation at the start of the first block crossing
         /// the configured `oracleTaskInstallTime` after Gamma.
-        Delta,
+        TestnetPostGamma,
     }
 );
 
-/// Longevity Testnet chain id. Gates Delta and both owner fixes.
+/// Longevity Testnet chain id. Gates TestnetPostGamma and both owner fixes.
 pub const LONGEVITY_TESTNET_CHAIN_ID: u64 = 7_771_625;
 
 /// Canonical sender address of every Gravity protocol-injected system transaction
