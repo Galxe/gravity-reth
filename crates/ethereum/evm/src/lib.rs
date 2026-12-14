@@ -179,12 +179,11 @@ where
     /// The regular history-sync path passes [`DelegatedSafetyConfig::disabled`]. Gravity's live
     /// pipeline passes [`DelegatedSafetyConfig::enabled`]; grevm makes that policy inert for
     /// pre-Prague specs on a per-block basis.
-    pub fn parallel_executor_with_delegated_safety<'a, DB: ParallelDatabase + 'a>(
+    pub fn parallel_executor_with_delegated_safety<DB: ParallelDatabase>(
         &self,
         db: DB,
         delegated_safety: DelegatedSafetyConfig,
-    ) -> Box<dyn ParallelExecutor<Primitives = EthPrimitives, Error = BlockExecutionError> + 'a>
-    {
+    ) -> Box<GrevmExecutor<DB, Self, ChainSpec>> {
         let mut config = GrevmConfig::from_env().with_delegated_safety(delegated_safety);
         if get_gravity_config().disable_grevm {
             config.force_sequential = true;

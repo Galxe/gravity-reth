@@ -23,6 +23,7 @@ pub mod gravity_system_contracts;
 mod info;
 /// The chain spec module.
 mod spec;
+mod testnet_post_gamma;
 
 pub use alloy_chains::{Chain, ChainKind, NamedChain};
 /// Re-export for convenience
@@ -43,6 +44,7 @@ pub use spec::{
     BaseFeeParams, BaseFeeParamsKind, ChainSpec, ChainSpecBuilder, ChainSpecProvider,
     DepositContract, ForkBaseFeeParams, DEV, HOLESKY, HOODI, MAINNET, SEPOLIA,
 };
+pub use testnet_post_gamma::{testnet_post_gamma_config, TestnetPostGammaConfig};
 
 use reth_primitives_traits::sync::OnceLock;
 

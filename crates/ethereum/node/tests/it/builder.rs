@@ -45,6 +45,27 @@ fn test_basic_setup() {
 }
 
 #[tokio::test]
+async fn oracle_task_install_rejects_malformed_time_at_node_startup() {
+    let mut genesis = alloy_genesis::Genesis::default();
+    genesis.config.chain_id = reth_chainspec::LONGEVITY_TESTNET_CHAIN_ID;
+    // A string timestamp leaves the fork unscheduled. Startup must still reject it.
+    genesis.config.extra_fields.insert("oracleTaskInstallTime".into(), serde_json::json!("30"));
+    let config = NodeConfig::test().with_chain(reth_chainspec::ChainSpec::from(genesis));
+    let result = NodeBuilder::new(config)
+        .testing_node(Runtime::test())
+        .with_types::<EthereumNode>()
+        .with_components(EthereumNode::gravity_components())
+        .with_add_ons(EthereumAddOns::default())
+        .launch()
+        .await;
+    let Err(error) = result else { panic!("invalid installation time passed startup") };
+    assert!(
+        error.to_string().contains("oracleTaskInstallTime must be a Unix-seconds integer"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_eth_launcher() {
     let runtime = Runtime::test();
     let config = NodeConfig::test();

@@ -1,0 +1,287 @@
+//! `TestnetPostGamma` installs the missing Testnet Bridge before the activation block’s metadata
+//! and transactions. Historical Gamma and its deployed bytecode are independent of
+//! `TestnetPostGamma`.
+
+use super::gamma::{
+    NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
+    ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH,
+};
+use alloc::format;
+use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
+use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
+use alloy_sol_types::{sol, SolCall};
+use reth_chainspec::{
+    testnet_post_gamma_config, EthChainSpec, GravityHardfork, TestnetPostGammaConfig,
+    LONGEVITY_TESTNET_CHAIN_ID,
+};
+use reth_evm::execute::BlockExecutionError;
+use revm::{
+    bytecode::Bytecode,
+    state::{Account, AccountInfo, AccountStatus, EvmState},
+    Database, DatabaseCommit,
+};
+
+/// Receiver authorized by the native-mint precompile.
+pub const BRIDGE_RECEIVER: Address = address!("595475934ed7d9faa7fca28341c2ce583904a44e");
+const GOVERNANCE: Address = address!("00000000000000000000000000000001625f3000");
+
+// Contracts 174123adf25395d0490210a3fad46e6018e10366, solc 0.8.30,
+// optimizer 200, via IR, Prague, metadata bytecode hash disabled.
+const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
+    b256!("13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74");
+const NATIVE_ORACLE_CALLBACK_RUNTIME: &[u8] =
+    include_bytes!("bytecodes/oracle_task_install/NativeOracle.bin");
+const BRIDGE_RECEIVER_TEMPLATE: &[u8] =
+    include_bytes!("bytecodes/oracle_task_install/GBridgeReceiver.bin");
+// Frozen solc immutableReferences, independently bound to the public getters.
+const RECEIVER_BRIDGE_OFFSETS: [usize; 2] = [84, 832];
+const RECEIVER_SOURCE_OFFSETS: [usize; 2] = [153, 790];
+
+/// Construct the frozen Receiver runtime with its two constructor immutables.
+/// The installer requires the resulting hash to equal `receiverCodeHash`.
+fn bridge_receiver_runtime(source_id: U256, trusted_bridge: Address) -> Bytes {
+    let mut runtime = BRIDGE_RECEIVER_TEMPLATE.to_vec();
+    let bridge_word = trusted_bridge.into_word();
+    for offset in RECEIVER_BRIDGE_OFFSETS {
+        runtime[offset..offset + 32].copy_from_slice(bridge_word.as_slice());
+    }
+    for offset in RECEIVER_SOURCE_OFFSETS {
+        runtime[offset..offset + 32].copy_from_slice(&source_id.to_be_bytes::<32>());
+    }
+    runtime.into()
+}
+
+sol! {
+    struct OracleTask { bytes config; uint64 updatedAt; }
+    function getSourceIds(uint32 sourceType) external view returns (uint256[]);
+    function getTask(uint32 sourceType, uint256 sourceId, bytes32 taskName) external view returns (OracleTask);
+    function setTask(uint32 sourceType, uint256 sourceId, bytes32 taskName, bytes config) external;
+    function getDefaultCallback(uint32 sourceType) external view returns (address);
+    function getCallback(uint32 sourceType, uint256 sourceId) external view returns (address);
+    function setDefaultCallback(uint32 sourceType, address callback) external;
+    function trustedBridge() external view returns (address);
+    function trustedSourceId() external view returns (uint256);
+}
+
+/// Validate the configured Receiver runtime before starting the node.
+pub fn validate_startup_config<S: EthChainSpec + ?Sized>(
+    spec: &S,
+) -> Result<(), BlockExecutionError> {
+    if let Some(config) = testnet_post_gamma_config(spec).map_err(BlockExecutionError::msg)? {
+        checked_receiver_runtime(&config)?;
+    }
+    Ok(())
+}
+
+fn check_installed_code<DB: Database>(
+    db: &mut DB,
+    config: &TestnetPostGammaConfig,
+) -> Result<(), BlockExecutionError> {
+    check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH)?;
+    check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
+    check_code(db, BRIDGE_RECEIVER, config.receiver_code_hash)?;
+    Ok(())
+}
+
+/// Only decode the Bridge parameters on the actual timestamp crossing.
+pub(crate) fn activation_config(
+    spec: &impl EthChainSpec,
+    timestamp: u64,
+    parent_timestamp: u64,
+) -> Result<Option<TestnetPostGammaConfig>, BlockExecutionError> {
+    if spec.chain_id() != LONGEVITY_TESTNET_CHAIN_ID ||
+        !spec
+            .gravity_hardforks()
+            .fork(GravityHardfork::TestnetPostGamma)
+            .transitions_at_timestamp(timestamp, parent_timestamp)
+    {
+        return Ok(None)
+    }
+    let config = testnet_post_gamma_config(spec)
+        .map_err(BlockExecutionError::msg)?
+        .ok_or_else(|| failure("scheduled without installation inputs"))?;
+    Ok(Some(config))
+}
+
+/// Writes use the current block's execution state. On any error the executor
+/// must discard the block and re-execute from the parent state.
+///
+/// Calls use revm's fixed system-call gas budget, no normal transaction validation,
+/// nonce increment, fees, receipt, or header gas. No custom mint precompile is installed.
+pub(crate) fn install_bridge<DB: alloy_evm::Database + DatabaseCommit>(
+    db: &mut DB,
+    config: &TestnetPostGammaConfig,
+    env: &EvmEnv,
+    block_number: u64,
+    execution_path: &'static str,
+) -> Result<(), BlockExecutionError> {
+    let timestamp: u64 = env.block_env.timestamp.saturating_to();
+    let native = check_code(db, NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH)?;
+    check_code(db, ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH)?;
+    // Check all Bridge sources. With a zero default, getCallback exposes any source override.
+    if !query(db, env, ORACLE_TASK_CONFIG_ADDRESS, getSourceIdsCall { sourceType: 0 })?.is_empty() ||
+        !query(db, env, NATIVE_ORACLE_ADDRESS, getDefaultCallbackCall { sourceType: 0 })?
+            .is_zero() ||
+        !query(
+            db,
+            env,
+            NATIVE_ORACLE_ADDRESS,
+            getCallbackCall { sourceType: 0, sourceId: config.source_id },
+        )?
+        .is_zero()
+    {
+        return Err(failure("expected empty Testnet Bridge configuration"))
+    }
+    install_receiver(db, config)?;
+    if query(db, env, BRIDGE_RECEIVER, trustedBridgeCall {})? != config.trusted_bridge ||
+        query(db, env, BRIDGE_RECEIVER, trustedSourceIdCall {})? != config.source_id
+    {
+        return Err(failure("Receiver trust does not match installation inputs"))
+    }
+
+    let mut replacement = Account::from(AccountInfo {
+        code_hash: NATIVE_ORACLE_CALLBACK_CODE_HASH,
+        code: Some(Bytecode::new_raw(Bytes::from_static(NATIVE_ORACLE_CALLBACK_RUNTIME))),
+        ..native
+    });
+    replacement.mark_touch();
+    db.commit(core::iter::once((NATIVE_ORACLE_ADDRESS, replacement)).collect());
+    mutate(
+        db,
+        env,
+        ORACLE_TASK_CONFIG_ADDRESS,
+        setTaskCall {
+            sourceType: 0,
+            sourceId: config.source_id,
+            taskName: config.task_name,
+            config: config.task_config.clone(),
+        },
+    )?;
+    mutate(
+        db,
+        env,
+        NATIVE_ORACLE_ADDRESS,
+        setDefaultCallbackCall { sourceType: 0, callback: BRIDGE_RECEIVER },
+    )?;
+    check_installed_code(db, config)?;
+    let task = query(
+        db,
+        env,
+        ORACLE_TASK_CONFIG_ADDRESS,
+        getTaskCall { sourceType: 0, sourceId: config.source_id, taskName: config.task_name },
+    )?;
+    if task.config != config.task_config ||
+        task.updatedAt != timestamp ||
+        query(db, env, NATIVE_ORACLE_ADDRESS, getDefaultCallbackCall { sourceType: 0 })? !=
+            BRIDGE_RECEIVER
+    {
+        return Err(failure("installation postconditions failed"))
+    }
+    tracing::info!(target: "reth::evm::hardfork", block_number, block_timestamp = timestamp,
+        source_id = ?config.source_id, task_name = ?config.task_name,
+        fork = "TestnetPostGamma", action = "installed", execution_path, "oracle_task_install_applied");
+    Ok(())
+}
+
+fn failure(detail: &str) -> BlockExecutionError {
+    BlockExecutionError::msg(format!("TestnetPostGamma: {detail}"))
+}
+
+fn checked_receiver_runtime(config: &TestnetPostGammaConfig) -> Result<Bytes, BlockExecutionError> {
+    let runtime = bridge_receiver_runtime(config.source_id, config.trusted_bridge);
+    let derived = keccak256(&runtime);
+    if derived != config.receiver_code_hash {
+        return Err(failure(&format!(
+            "receiverCodeHash mismatch: configured {}, derived {derived} from sourceId and trustedBridge",
+            config.receiver_code_hash,
+        )))
+    }
+    Ok(runtime)
+}
+
+/// Install only on an absent or unused empty-code account. A prefunding transfer must
+/// not prevent activation, and existing account fields/storage must survive.
+fn install_receiver<DB: Database + DatabaseCommit>(
+    db: &mut DB,
+    config: &TestnetPostGammaConfig,
+) -> Result<(), BlockExecutionError> {
+    let runtime = checked_receiver_runtime(config)?;
+    let previous = db.basic(BRIDGE_RECEIVER).map_err(BlockExecutionError::other)?;
+    if previous.as_ref().is_some_and(|info| {
+        info.nonce != 0 || (info.code_hash != B256::ZERO && info.code_hash != keccak256([]))
+    }) {
+        return Err(failure("Receiver account conflicts with installation inputs"))
+    }
+    let created = previous.is_none();
+    let mut receiver = Account::from(AccountInfo {
+        nonce: 1,
+        code_hash: config.receiver_code_hash,
+        code: Some(Bytecode::new_raw(runtime)),
+        ..previous.unwrap_or_default()
+    });
+    receiver.mark_touch();
+    if created {
+        receiver.status |= AccountStatus::Created;
+    }
+    db.commit(core::iter::once((BRIDGE_RECEIVER, receiver)).collect());
+    Ok(())
+}
+
+fn check_code<DB: Database>(
+    db: &mut DB,
+    address: Address,
+    expected: B256,
+) -> Result<AccountInfo, BlockExecutionError> {
+    let info = db
+        .basic(address)
+        .map_err(BlockExecutionError::other)?
+        .ok_or_else(|| failure(&format!("required account is missing at {address}")))?;
+    if info.code_hash != expected {
+        return Err(failure(&format!(
+            "unexpected runtime hash at {address}: expected {expected}, found {}",
+            info.code_hash,
+        )))
+    }
+    Ok(info)
+}
+
+fn system_call<DB: alloy_evm::Database, C: SolCall>(
+    db: &mut DB,
+    env: &EvmEnv,
+    address: Address,
+    call: C,
+) -> Result<(Bytes, EvmState), BlockExecutionError> {
+    let mut evm = EthEvmBuilder::new(db, env.clone()).build();
+    let result = evm
+        .transact_system_call(GOVERNANCE, address, call.abi_encode().into())
+        .map_err(BlockExecutionError::other)?;
+    if !result.result.is_success() {
+        return Err(failure(&format!("system call 0x{:02x?} failed", C::SELECTOR)))
+    }
+    let output = result.result.output().cloned().unwrap_or_default();
+    Ok((output, result.state))
+}
+
+fn query<DB: alloy_evm::Database, C: SolCall>(
+    db: &mut DB,
+    env: &EvmEnv,
+    address: Address,
+    call: C,
+) -> Result<C::Return, BlockExecutionError> {
+    let (output, _) = system_call(db, env, address, call)?;
+    C::abi_decode_returns_validate(&output).map_err(BlockExecutionError::other)
+}
+
+fn mutate<DB: alloy_evm::Database + DatabaseCommit, C: SolCall>(
+    db: &mut DB,
+    env: &EvmEnv,
+    address: Address,
+    call: C,
+) -> Result<(), BlockExecutionError> {
+    let (_, state) = system_call(db, env, address, call)?;
+    db.commit(state);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
