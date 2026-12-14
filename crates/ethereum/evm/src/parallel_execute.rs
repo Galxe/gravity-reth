@@ -1,6 +1,9 @@
 //! Parallel EVM executor using Grevm
 
-use crate::RethReceiptBuilder;
+use crate::{
+    hardfork::{gamma, testnet_post_gamma},
+    RethReceiptBuilder,
+};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip4895::Withdrawal, eip7685::Requests};
@@ -16,9 +19,7 @@ use grevm::{
     DynParallelPrecompile, GrevmConfig, ParallelBundleState, ParallelState, Scheduler,
     TxExecutionOutcome,
 };
-use reth_chainspec::{
-    EthChainSpec, EthereumHardfork, EthereumHardforks, GravityHardfork, Hardforks,
-};
+use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, Hardforks};
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_evm::{
     execute::{
@@ -103,6 +104,30 @@ where
             custom_precompiles: None,
             grevm_config,
         }
+    }
+
+    /// Apply `TestnetPostGamma` in the live pipe before any protocol transaction.
+    pub fn apply_testnet_post_gamma(
+        &mut self,
+        env: &EvmEnv,
+        parent_timestamp: u64,
+        block_number: u64,
+    ) -> Result<(), BlockExecutionError> {
+        let timestamp = env.block_env.timestamp.saturating_to();
+        if let Some(config) = testnet_post_gamma::activation_config(
+            self.chain_spec.as_ref(),
+            timestamp,
+            parent_timestamp,
+        )? {
+            testnet_post_gamma::install_bridge(
+                self.state.as_mut().unwrap(),
+                &config,
+                env,
+                block_number,
+                "grevm",
+            )?;
+        }
+        Ok(())
     }
 
     fn apply_pre_execution_changes(
@@ -272,18 +297,8 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        // Gravity hardforks are end-of-block state transitions. The first block
-        // at or after gammaTime executes against the old runtime and commits the
-        // new runtime in its post-state, so upgraded contracts are visible in
-        // the following block. The migration itself is codehash-idempotent, which
-        // keeps canonical, history, and sequential execution aligned even when a
-        // replay batch starts after the exact activation timestamp.
-        if self
-            .chain_spec
-            .gravity_hardforks()
-            .is_fork_active_at_timestamp(GravityHardfork::Gamma, block.timestamp())
-        {
-            crate::hardfork::gamma::apply_state_changes(self, block.number(), block.timestamp())?;
+        if gamma::should_apply(self.chain_spec.as_ref(), block.timestamp()) {
+            gamma::apply_state_changes(self, block.number(), block.timestamp())?;
         }
 
         // Note: `SystemCaller::try_on_state_with` (source-aware `OnStateHook` notification)
