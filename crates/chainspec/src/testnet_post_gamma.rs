@@ -25,8 +25,8 @@ pub struct TestnetPostGammaConfig {
 
 /// Parse explicit inputs without silently disabling malformed present keys.
 ///
-/// `From<Genesis>` remains infallible. The SDK rejects invalid inputs at startup.
-/// Execution only needs the full configuration on the `TestnetPostGamma` activation block.
+/// `From<Genesis>` remains infallible. The Gravity executor builder rejects invalid inputs at
+/// startup. Execution only needs the full configuration on the `TestnetPostGamma` activation block.
 pub fn testnet_post_gamma_config<S: EthChainSpec + ?Sized>(
     spec: &S,
 ) -> Result<Option<TestnetPostGammaConfig>, String> {
@@ -124,6 +124,10 @@ mod tests {
         let parsed = ChainSpec::from(genesis.clone());
         for spec in [&parsed, &built] {
             assert_eq!(
+                spec.genesis.config.extra_fields.get("oracleTaskInstall"),
+                genesis.config.extra_fields.get("oracleTaskInstall"),
+            );
+            assert_eq!(
                 spec.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma),
                 ForkCondition::Timestamp(30)
             );
@@ -157,8 +161,13 @@ mod tests {
             let mut invalid = base.clone();
             invalid.config.extra_fields.insert(key.into(), value);
             assert!(testnet_post_gamma_config(&ChainSpec::from(invalid.clone())).is_err());
-            invalid.config.chain_id = 1625;
-            assert!(testnet_post_gamma_config(&ChainSpec::from(invalid)).unwrap().is_none());
+            invalid.config.chain_id = 127_001;
+            let mainnet = ChainSpec::from(invalid);
+            assert_eq!(
+                mainnet.gravity_hardforks.fork(GravityHardfork::TestnetPostGamma),
+                ForkCondition::Never
+            );
+            assert!(testnet_post_gamma_config(&mainnet).unwrap().is_none());
         }
         for key in ["oracleTaskInstall", "oracleTaskInstallTime", "gammaTime"] {
             let mut invalid = base.clone();

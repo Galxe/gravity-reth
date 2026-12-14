@@ -497,8 +497,8 @@ impl<H: BlockHeader> Default for ChainSpec<H> {
 }
 
 impl ChainSpec {
-    // Only the activation time belongs in the schedule. The SDK validates the
-    // complete installation inputs at startup, including malformed timestamps.
+    // Only the activation time belongs in the schedule. The Gravity executor builder
+    // validates the full input even if a malformed timestamp leaves the fork unscheduled.
     fn with_testnet_post_gamma_fork(mut self) -> Self {
         if self.chain.id() == crate::LONGEVITY_TESTNET_CHAIN_ID &&
             let Some(time) = self

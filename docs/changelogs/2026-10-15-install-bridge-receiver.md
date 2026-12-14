@@ -32,8 +32,10 @@ after genesis and `gammaTime`. The `config.oracleTaskInstall` object has five fi
 | `trustedBridge` | Nonzero Sender address |
 
 Omitting both installation keys disables TestnetPostGamma. Other networks ignore them.
-[SDK #862](https://github.com/Galxe/gravity-sdk/pull/862) rejects malformed input
-or a Receiver hash inconsistent with the source ID and Sender at startup.
+On full node startup, `GravityExecutorBuilder::build_evm` validates the Genesis
+inputs and derived Receiver hash after database initialization and before the
+transaction pool and network start. It checks malformed timestamps even when
+the schedule has no entry. Standalone commands such as `init` skip this check.
 Only the crossing block verifies the installed runtimes. Later blocks never install
 late or overwrite governance edits. Restarts use the usual database recovery path.
 
@@ -62,13 +64,15 @@ Malformed successful returns and failures of the outer transaction can still rev
 The pipe tests observe the Receiver from inside `onBlockStart`. The first signed
 user transaction of a normal H records the task count and default callback.
 Run the three cases separately because each starts a node with process-global
-configuration. SDK parser checks and the [four-validator acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
-cover malformed inputs, restart and catch-up with the original database.
+configuration. The node builder test checks startup rejection. The
+[four-validator acceptance tools](https://github.com/Galxe/mono-grav/pull/189)
+cover restart and catch-up with the original database.
 
 ```sh
 cargo test --locked -p reth-chainspec oracle_task_install
 cargo test --locked -p reth-evm-ethereum oracle_task_install
 export RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld"
+cargo test --locked -p reth-node-ethereum --features tokio/taskdump --test it oracle_task_install
 unset GRETH_DISABLE_PIPE_EXECUTION
 for case in first_user_transaction epoch_boundary epoch_boundary_jumps_over_testnet_post_gamma; do
   cargo test --locked -p reth-pipe-exec-layer-ext-v2 --features tokio/taskdump \
