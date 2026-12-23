@@ -99,6 +99,9 @@ pub struct BlockchainEventSource {
     /// Current block cursor for polling
     cursor: AtomicU64,
 
+    /// Confirmed block to include once on resume. A nonce can be in the middle of a block.
+    resume_block: AtomicU64,
+
     /// Last event we returned to caller (for exactly-once tracking and persistence)
     last_processed: Mutex<LastProcessedEvent>,
 }
@@ -155,6 +158,11 @@ impl BlockchainEventSource {
             rpc_client,
             portal_address,
             cursor: AtomicU64::new(cursor),
+            resume_block: AtomicU64::new(if latest_onchain_nonce > 0 {
+                latest_position
+            } else {
+                0
+            }),
             last_processed: Mutex::new(LastProcessedEvent::new(
                 latest_onchain_nonce,
                 latest_position,
@@ -194,6 +202,7 @@ impl BlockchainEventSource {
     /// Set the last processed event (used when initializing from on-chain state)
     pub async fn set_last_processed(&self, nonce: u128, block: u64) {
         *self.last_processed.lock().await = LastProcessedEvent::new(nonce, block);
+        self.resume_block.store(if nonce > 0 { block } else { 0 }, Ordering::Relaxed);
     }
 
     /// Fast-forward both cursor and `last_processed` state
@@ -228,6 +237,15 @@ impl BlockchainEventSource {
     pub fn set_cursor(&self, block: u64) {
         self.cursor.store(block, Ordering::Relaxed);
     }
+
+    fn poll_range(&self, finalized_block: u64) -> Option<(u64, u64)> {
+        let from = match self.resume_block.load(Ordering::Relaxed) {
+            0 => self.cursor().checked_add(1)?,
+            block => block,
+        };
+        let to = from.saturating_add(Self::MAX_BLOCKS_PER_POLL - 1).min(finalized_block);
+        (from <= to).then_some((from, to))
+    }
 }
 
 #[async_trait]
@@ -241,30 +259,32 @@ impl OracleDataSource for BlockchainEventSource {
     }
 
     async fn poll(&self) -> Result<Vec<OracleData>> {
-        let cursor = self.cursor.load(Ordering::Relaxed);
         let finalized_block = self.rpc_client.get_finalized_block_number().await?;
-        let to_block =
-            std::cmp::min(cursor.saturating_add(Self::MAX_BLOCKS_PER_POLL), finalized_block);
-
-        if to_block <= cursor {
+        let Some((from_block, to_block)) = self.poll_range(finalized_block) else {
             return Ok(vec![]);
-        }
+        };
 
         let filter = Filter::new()
             .address(self.portal_address)
             .event_signature(MessageSent::SIGNATURE_HASH)
-            .from_block(cursor + 1)
+            .from_block(from_block)
             .to_block(to_block);
 
         debug!(
             target: "blockchain_source",
             chain_id = self.chain_id,
-            from_block = cursor + 1,
+            from_block,
             to_block = to_block,
             "Polling for MessageSent events"
         );
 
         let logs = self.rpc_client.get_logs(&filter).await?;
+        self.process_logs(logs, to_block).await
+    }
+}
+
+impl BlockchainEventSource {
+    async fn process_logs(&self, logs: Vec<RpcLog>, to_block: u64) -> Result<Vec<OracleData>> {
         let mut results = Vec::with_capacity(logs.len());
 
         // Filter events strictly greater than last processed nonce
@@ -308,21 +328,23 @@ impl OracleDataSource for BlockchainEventSource {
 
         let results = canonicalize_events(results, last_nonce)?;
 
-        // Update cursor
-        self.cursor.store(to_block, Ordering::Relaxed);
-
-        // Track max nonce for exactly-once semantics (atomic update of nonce + block)
+        // Keep a later empty scan if the confirmed block was complete. If we recovered
+        // more events, continue from this range so we can check the intervening blocks.
         if let Some(last) = results.last() {
             *self.last_processed.lock().await =
                 LastProcessedEvent::new(last.nonce, last.source_position);
+            self.set_cursor(to_block);
+        } else {
+            self.cursor.fetch_max(to_block, Ordering::Relaxed);
         }
+        self.resume_block.store(0, Ordering::Relaxed);
 
         let current_last_nonce = self.last_nonce().await;
         info!(
             target: "blockchain_source",
             chain_id = self.chain_id,
             events_found = results.len(),
-            new_cursor = to_block,
+            new_cursor = self.cursor(),
             last_nonce = ?current_last_nonce,
             "Poll completed"
         );
@@ -422,6 +444,64 @@ mod tests {
 
     fn oracle_data(nonce: u128, source_position: u64) -> OracleData {
         OracleData { nonce, source_position, payload: Bytes::new() }
+    }
+
+    fn message(nonce: u128, block: u64) -> RpcLog {
+        let event = MessageSent { nonce, blockNumber: U256::from(block), payload: Bytes::new() };
+        let log = alloy_primitives::Log::new_from_event_unchecked(Address::ZERO, event);
+        RpcLog { inner: MessageSent::encode_log(&log), ..Default::default() }
+    }
+
+    async fn restored(cursor: u64, nonce: u128, position: u64) -> BlockchainEventSource {
+        BlockchainEventSource::new_with_progress(
+            1,
+            "http://127.0.0.1",
+            Address::ZERO,
+            cursor,
+            nonce,
+            position,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resume_partial_block_even_without_a_later_finalized_block() {
+        let source = restored(100, 1, 100).await;
+        assert_eq!(source.poll_range(99), None);
+        assert_eq!(source.poll_range(100), Some((100, 100)));
+
+        // A gap must leave the same block available for retry.
+        assert!(source.process_logs(vec![message(3, 100)], 100).await.is_err());
+        assert_eq!(source.poll_range(100), Some((100, 100)));
+        let logs = vec![message(1, 100), message(2, 100), message(3, 100)];
+        let events = source.process_logs(logs, 100).await.unwrap();
+        assert_eq!(events.iter().map(|e| e.nonce).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(source.last_nonce().await, Some(3));
+        assert_eq!(source.poll_range(100), None);
+        assert_eq!(source.poll_range(101), Some((101, 101)));
+    }
+
+    #[tokio::test]
+    async fn resume_complete_block_keeps_a_later_empty_scan_cursor() {
+        let source = restored(500, 3, 100).await;
+        assert_eq!(source.poll_range(501), Some((100, 199)));
+        assert!(source.process_logs(vec![message(3, 100)], 199).await.unwrap().is_empty());
+        assert_eq!(source.cursor(), 500);
+        assert_eq!(source.poll_range(501), Some((501, 501)));
+    }
+
+    #[tokio::test]
+    async fn resume_reconciled_progress_rescans_after_recovering_a_missing_event() {
+        let source = restored(500, 0, 0).await;
+        assert_eq!(source.poll_range(501), Some((501, 501)));
+        source.reconcile_progress(1, 100).await;
+        assert_eq!(source.poll_range(501), Some((100, 199)));
+        let logs = vec![message(1, 100), message(2, 100), message(3, 101)];
+        let events = source.process_logs(logs, 199).await.unwrap();
+        assert_eq!(events.iter().map(|e| e.nonce).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(source.last_nonce_block().await, Some(101));
+        assert_eq!(source.poll_range(501), Some((200, 299)));
     }
 
     #[test]
