@@ -159,7 +159,7 @@ where
         self.inner.evm.block().timestamp().saturating_to()
     }
 
-    /// Applies Prague, Alpha and `TestnetPostGamma` activation-block changes, in the pipe's order.
+    /// Applies Prague, Alpha and the Oracle activation-block changes, in the pipe's order.
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
@@ -170,7 +170,11 @@ where
                 .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) &&
             !chain_spec
                 .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
+                .is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp) &&
+            !(chain_spec.chain_id() == gamma::GRAVITY_MAINNET &&
+                chain_spec
+                    .gravity_hardforks()
+                    .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp))
         {
             return Ok(())
         }
@@ -200,6 +204,9 @@ where
             parent_timestamp,
             number,
         )?;
+        if gamma::mainnet_transition(chain_spec, timestamp, parent_timestamp) {
+            return gamma::apply_mainnet(&mut state, number, timestamp)
+        }
         if let Some(config) =
             testnet_post_gamma::activation_config(chain_spec, timestamp, parent_timestamp)?
         {
@@ -465,6 +472,54 @@ mod oracle_task_install_tests {
                 HASH,
                 BodyFacts { only_system_txs: true, is_pre_alpha_dkg_epoch_block: false },
             )),
+        }
+    }
+
+    #[test]
+    fn mainnet_gamma_committed_replay_preserves_existing_accounts_and_storage() {
+        use crate::hardfork::{gamma::*, testnet_post_gamma::tests::pre_gamma_db};
+        use alloy_genesis::Genesis;
+
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 127_001;
+        genesis.config.extra_fields.insert("gammaTime".into(), serde_json::json!(100));
+        genesis.config.shanghai_time = Some(0);
+        genesis.config.cancun_time = Some(0);
+        genesis.config.prague_time = Some(0);
+        let spec = Arc::new(ChainSpec::from(genesis));
+        for epoch in [false, true] {
+            let factory = GravityBlockExecutorFactory::new(
+                spec.clone(),
+                Arc::new(Reader { reads: Default::default(), epoch, parent: Some(99) }),
+            );
+            let mut db = pre_gamma_db();
+            let contracts = [
+                (NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH),
+                (ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
+            ];
+            let slot = U256::from(17);
+            for (address, _) in contracts {
+                let mut info = db.basic(address).unwrap().unwrap();
+                info.balance = U256::from(42);
+                info.nonce = 7;
+                db.insert_account_info(address, info);
+                db.insert_account_storage(address, slot, U256::from(2746)).unwrap();
+            }
+            let mut block_env = env(100);
+            block_env.cfg_env.chain_id = 127_001;
+            let evm = factory.evm_factory().create_evm(db, block_env);
+            let mut executor = factory.create_executor(evm, ctx(true));
+            executor.apply_pre_execution_changes().unwrap();
+            assert_eq!(executor.epoch_change, epoch);
+            for (address, hash) in contracts {
+                let db = executor.evm_mut().db_mut();
+                let info = db.basic(address).unwrap().unwrap();
+                assert_eq!(info.code_hash, hash);
+                assert_eq!((info.nonce, info.balance), (7, U256::from(42)));
+                assert_eq!(db.storage(address, slot).unwrap(), U256::from(2746));
+            }
+            let (_, result) = executor.finish().unwrap();
+            assert!(result.receipts.is_empty());
         }
     }
 

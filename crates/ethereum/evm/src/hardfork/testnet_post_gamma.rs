@@ -3,12 +3,13 @@
 //! `TestnetPostGamma`.
 
 use super::gamma::{
-    NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
+    NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH, NATIVE_ORACLE_CALLBACK_RUNTIME,
+    NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_ADDRESS,
     ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH,
 };
 use alloc::format;
 use alloy_evm::{eth::EthEvmBuilder, Evm, EvmEnv};
-use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall};
 use reth_chainspec::{
     testnet_post_gamma_config, EthChainSpec, GravityHardfork, TestnetPostGammaConfig,
@@ -27,10 +28,6 @@ const GOVERNANCE: Address = address!("00000000000000000000000000000001625f3000")
 
 // Contracts 174123adf25395d0490210a3fad46e6018e10366, solc 0.8.30,
 // optimizer 200, via IR, Prague, metadata bytecode hash disabled.
-const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
-    b256!("13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74");
-const NATIVE_ORACLE_CALLBACK_RUNTIME: &[u8] =
-    include_bytes!("bytecodes/oracle_task_install/NativeOracle.bin");
 const BRIDGE_RECEIVER_TEMPLATE: &[u8] =
     include_bytes!("bytecodes/oracle_task_install/GBridgeReceiver.bin");
 // Frozen solc immutableReferences, independently bound to the public getters.

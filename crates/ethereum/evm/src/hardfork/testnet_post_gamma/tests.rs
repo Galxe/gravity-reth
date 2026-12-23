@@ -528,7 +528,7 @@ fn oracle_task_install_reads_current_grevm_cache() {
     executor
         .apply_state_change(core::iter::once((NATIVE_ORACLE_ADDRESS, cached)).collect())
         .unwrap();
-    assert!(executor.apply_testnet_post_gamma(&env(T), T - 1, 73).is_err());
+    assert!(executor.apply_oracle_hardfork(&env(T), T - 1, 73).is_err());
     let bundle = executor.take_bundle();
     assert!(
         !bundle.state.contains_key(&ORACLE_TASK_CONFIG_ADDRESS),
@@ -601,7 +601,7 @@ fn oracle_task_install_grevm_empty_block_boundary() {
     let spec = spec();
     let config = EthEvmConfig::new(spec.clone());
     let mut executor = GrevmExecutor::new(spec, &config, seeded_db());
-    executor.apply_testnet_post_gamma(&env(T), T - 1, 73).unwrap();
+    executor.apply_oracle_hardfork(&env(T), T - 1, 73).unwrap();
     let installed = executor.execute(&empty_block(73, T)).unwrap();
     let result = installed.result;
     assert!(result.receipts.is_empty());
