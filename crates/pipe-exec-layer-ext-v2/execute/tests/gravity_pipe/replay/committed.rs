@@ -36,8 +36,6 @@ pub(super) struct Committed {
     pub(super) state: ChangedState,
     /// Account fields the block wrote outside its transactions.
     pub(super) outside_writes: Vec<(Address, Field)>,
-    /// The part of `outside_writes` made after the block's last transaction.
-    pub(super) writes_after_transactions: Vec<(Address, Field)>,
 }
 
 impl Committed {
@@ -68,7 +66,6 @@ impl Committed {
             receipts,
             state: ChangedState::read(provider, number..=number),
             outside_writes: written_outside_transactions(phase, pipe_block),
-            writes_after_transactions: written_after_transactions(phase),
         }
     }
 
@@ -221,17 +218,10 @@ fn written_outside_transactions(phase: Phase, block: &CommittedBlock) -> Vec<(Ad
     if phase == Phase::Activation(Fork::Alpha) {
         writes.push((SYSTEM_CALLER, Field::Balance));
     }
-    writes.extend(written_after_transactions(phase));
-    writes
-}
-
-/// Account fields the chain writes after the block's last transaction.
-fn written_after_transactions(phase: Phase) -> Vec<(Address, Field)> {
-    // The Gamma hook replaces two oracle runtimes after the last transaction of the first
-    // executed block at or after gammaTime, which is the activation block: activation blocks
-    // never change epoch.
+    // Mainnet Gamma replaces both runtimes before the first transaction. Transaction
+    // diffs omit these writes, but the state at the last transaction includes them.
     if phase == Phase::Activation(Fork::Gamma) {
-        return vec![(NATIVE_ORACLE_ADDR, Field::Code), (ORACLE_TASK_CONFIG_ADDR, Field::Code)];
+        writes.extend([(NATIVE_ORACLE_ADDR, Field::Code), (ORACLE_TASK_CONFIG_ADDR, Field::Code)]);
     }
-    Vec::new()
+    writes
 }
