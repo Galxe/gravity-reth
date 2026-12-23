@@ -164,17 +164,12 @@ where
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
         // Only committed block replay enters this path.
-        if !chain_spec.is_prague_active_at_timestamp(timestamp) &&
-            !chain_spec
-                .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) &&
-            !chain_spec
-                .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp) &&
-            !(chain_spec.chain_id() == gamma::GRAVITY_MAINNET &&
-                chain_spec
-                    .gravity_hardforks()
-                    .is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp))
+        let forks = chain_spec.gravity_hardforks();
+        if !(chain_spec.is_prague_active_at_timestamp(timestamp) ||
+            forks.is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) ||
+            forks.is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp) ||
+            (chain_spec.chain_id() == gamma::GRAVITY_MAINNET &&
+                forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp)))
         {
             return Ok(())
         }

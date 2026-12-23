@@ -1,11 +1,11 @@
 //! Gamma replaces the code of two existing Oracle accounts without writing storage.
 //!
-//! Gravity Mainnet switches directly to the callback-safe NativeOracle at the start
+//! Gravity Mainnet switches directly to the callback-safe `NativeOracle` at the start
 //! of the timestamp crossing block, before protocol transactions, in both the live
 //! pipe and committed replay. The parent must still have both original runtimes.
 //!
 //! Other chains retain the historical block-end transition to the original Gamma
-//! pair. TestnetPostGamma later replaces NativeOracle and installs the Testnet Bridge.
+//! pair. `TestnetPostGamma` later replaces `NativeOracle` and installs the Testnet Bridge.
 
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
