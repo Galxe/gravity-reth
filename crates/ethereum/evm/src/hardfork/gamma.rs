@@ -1,16 +1,16 @@
 //! Gamma replaces the code of two existing Oracle accounts without writing storage.
 //!
-//! Gravity Mainnet switches directly to the callback-safe `NativeOracle` at the start
-//! of the timestamp crossing block, before protocol transactions, in both the live
-//! pipe and committed replay. The parent must still have both original runtimes.
+//! On the first timestamp crossing, the live pipe and committed replay install the
+//! callback-safe `NativeOracle` before protocol transactions. Both original runtimes
+//! must still be present.
 //!
-//! Other chains retain the historical block-end transition to the original Gamma
-//! pair. `TestnetPostGamma` later replaces `NativeOracle` and installs the Testnet Bridge.
+//! Longevity already ran Gamma at block end with the original Gamma runtime.
+//! Preserve that history until `TestnetPostGamma` installs the Bridge.
 
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
 use alloy_primitives::{address, b256, Address, Bytes, B256};
-use reth_chainspec::{EthChainSpec, GravityHardfork};
+use reth_chainspec::{EthChainSpec, ForkCondition, GravityHardfork, LONGEVITY_TESTNET_CHAIN_ID};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -35,7 +35,6 @@ pub(crate) const NATIVE_ORACLE_POST_FORK_CODE_HASH: B256 =
 pub(crate) const ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH: B256 =
     b256!("a21bf93e6123b0104b9ea851b8154fb342a5b576c22c71f15f851e266faa9f7f");
 
-pub(crate) const GRAVITY_MAINNET: u64 = 127_001;
 // Contracts #119, embedded from the same 174123ad build as TestnetPostGamma.
 pub(crate) const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
     b256!("13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74");
@@ -70,7 +69,7 @@ const UPGRADES: [CodeUpgrade; 2] = [
     },
 ];
 
-const MAINNET_UPGRADES: [CodeUpgrade; 2] = [
+const BLOCK_START_UPGRADES: [CodeUpgrade; 2] = [
     CodeUpgrade {
         post_fork_hash: NATIVE_ORACLE_CALLBACK_CODE_HASH,
         runtime: NATIVE_ORACLE_CALLBACK_RUNTIME,
@@ -79,31 +78,32 @@ const MAINNET_UPGRADES: [CodeUpgrade; 2] = [
     UPGRADES[1],
 ];
 
-/// Only the crossing block on Mainnet installs the final Oracle runtimes.
-pub(crate) fn mainnet_transition(
-    spec: &impl EthChainSpec,
-    timestamp: u64,
-    parent_timestamp: u64,
-) -> bool {
-    spec.chain_id() == GRAVITY_MAINNET &&
-        spec.gravity_hardforks()
-            .fork(GravityHardfork::Gamma)
-            .transitions_at_timestamp(timestamp, parent_timestamp)
+fn uses_legacy_gamma(spec: &impl EthChainSpec) -> bool {
+    spec.chain_id() == LONGEVITY_TESTNET_CHAIN_ID
+}
+
+/// Replay must look up the parent for the same fork that the live pipe checks.
+pub(crate) fn block_start_fork(spec: &impl EthChainSpec) -> ForkCondition {
+    if uses_legacy_gamma(spec) {
+        ForkCondition::Never
+    } else {
+        spec.gravity_hardforks().fork(GravityHardfork::Gamma)
+    }
 }
 
 /// Migrate existing accounts without initializing tasks or callbacks.
-pub(crate) fn apply_mainnet(
+pub(crate) fn apply_at_block_start(
     executor: &mut (impl HardforkState + ?Sized),
     block_number: u64,
     block_timestamp: u64,
 ) -> Result<(), BlockExecutionError> {
-    apply_upgrades(executor, block_number, block_timestamp, MAINNET_UPGRADES, false)
+    apply_upgrades(executor, block_number, block_timestamp, BLOCK_START_UPGRADES, false)
 }
 
 /// The historical block-end check ends when `TestnetPostGamma` replaces `NativeOracle`.
-pub(crate) fn should_apply(spec: &impl EthChainSpec, timestamp: u64) -> bool {
+pub(crate) fn should_apply_at_block_end(spec: &impl EthChainSpec, timestamp: u64) -> bool {
     let forks = spec.gravity_hardforks();
-    spec.chain_id() != GRAVITY_MAINNET &&
+    uses_legacy_gamma(spec) &&
         forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
         !forks.is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
 }
@@ -148,7 +148,7 @@ fn apply_upgrades(
             pre_fork_count += 1;
         } else if !allow_already_upgraded {
             return Err(BlockExecutionError::msg(format!(
-                "Mainnet Gamma: {} has codehash {}, expected {}",
+                "Gamma: {} has codehash {}, expected {}",
                 upgrade.name, info.code_hash, upgrade.pre_fork_hash
             )))
         } else if info.code_hash == upgrade.post_fork_hash {
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_gamma_requires_both_original_runtimes_before_writing_either() {
+    fn block_start_gamma_requires_both_original_runtimes_before_writing_either() {
         let spec = test_chainspec();
         for (native, tasks) in [
             (B256::ZERO, ORACLE_TASK_CONFIG_PRE_FORK_CODE_HASH),
@@ -277,7 +277,7 @@ mod tests {
             (NATIVE_ORACLE_CALLBACK_CODE_HASH, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
         ] {
             let mut executor = grevm_executor(spec.clone(), seed_db(native, tasks));
-            assert!(apply_mainnet(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
+            assert!(apply_at_block_start(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
             assert!(executor.take_bundle().state.is_empty());
         }
         let mut db = CacheDB::new(EmptyDB::default());
@@ -286,7 +286,7 @@ mod tests {
             account(NATIVE_ORACLE_PRE_FORK_CODE_HASH, 11, 7),
         );
         let mut executor = grevm_executor(spec, db);
-        assert!(apply_mainnet(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
+        assert!(apply_at_block_start(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
         assert!(executor.take_bundle().state.is_empty());
     }
 

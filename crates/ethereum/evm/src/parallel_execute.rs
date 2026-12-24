@@ -114,8 +114,10 @@ where
         block_number: u64,
     ) -> Result<(), BlockExecutionError> {
         let timestamp = env.block_env.timestamp.saturating_to();
-        if gamma::mainnet_transition(self.chain_spec.as_ref(), timestamp, parent_timestamp) {
-            return gamma::apply_mainnet(self, block_number, timestamp)
+        if gamma::block_start_fork(self.chain_spec.as_ref())
+            .transitions_at_timestamp(timestamp, parent_timestamp)
+        {
+            return gamma::apply_at_block_start(self, block_number, timestamp)
         }
         if let Some(config) = testnet_post_gamma::activation_config(
             self.chain_spec.as_ref(),
@@ -300,7 +302,7 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        if gamma::should_apply(self.chain_spec.as_ref(), block.timestamp()) {
+        if gamma::should_apply_at_block_end(self.chain_spec.as_ref(), block.timestamp()) {
             gamma::apply_state_changes(self, block.number(), block.timestamp())?;
         }
 
@@ -543,7 +545,8 @@ mod tests {
     use alloy_sol_types::{sol, SolCall};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use reth_chainspec::{
-        ChainHardforks, ChainSpec, ChainSpecBuilder, ForkCondition, GravityHardfork, MAINNET,
+        Chain, ChainHardforks, ChainSpec, ChainSpecBuilder, ForkCondition, GravityHardfork,
+        LONGEVITY_TESTNET_CHAIN_ID, MAINNET,
     };
     use reth_ethereum_primitives::Block;
     use reth_evm::{execute::BasicBlockExecutor, parallel_execute::WrapExecutor};
@@ -606,8 +609,9 @@ mod tests {
         ) external;
     }
 
-    fn gamma_chainspec() -> Arc<ChainSpec> {
+    fn gamma_chainspec(chain_id: u64) -> Arc<ChainSpec> {
         let mut spec = ChainSpecBuilder::from(&*MAINNET)
+            .chain(Chain::from(chain_id))
             .shanghai_activated()
             .cancun_activated()
             .prague_activated()
@@ -791,7 +795,7 @@ mod tests {
     }
 
     fn execute_gamma_block(number: u64, timestamp: u64, force_sequential: bool) -> BundleState {
-        let chain_spec = gamma_chainspec();
+        let chain_spec = gamma_chainspec(LONGEVITY_TESTNET_CHAIN_ID);
         let evm_config = EthEvmConfig::new(chain_spec.clone());
         let db = gamma_seeded_db();
         let mut executor = if force_sequential {
@@ -806,9 +810,14 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_gamma_migrates_before_the_first_delivery_on_the_crossing_only() {
-        let mut spec = gamma_chainspec();
-        Arc::make_mut(&mut spec).chain = reth_chainspec::Chain::from(127_001u64);
+    fn gamma_migrates_before_the_first_delivery_on_the_crossing_only() {
+        for chain_id in [127_001, 1337] {
+            assert_gamma_delivery(chain_id);
+        }
+    }
+
+    fn assert_gamma_delivery(chain_id: u64) {
+        let spec = gamma_chainspec(chain_id);
         let config = EthEvmConfig::new(spec.clone());
         let t = GAMMA_ACTIVATION_TIME;
         for timestamp in [t, t + 3] {
@@ -835,7 +844,7 @@ mod tests {
                 .transact_system_txn(
                     env,
                     Vec::new(),
-                    oracle_record_batch_tx_env(0, 2, POST_FORK_SOURCE_POSITION, 127_001),
+                    oracle_record_batch_tx_env(0, 2, POST_FORK_SOURCE_POSITION, chain_id),
                 )
                 .unwrap();
             assert!(result.is_success());
@@ -864,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn gamma_is_a_timestamp_gated_grevm_post_execution_transition() {
+    fn longevity_gamma_is_a_timestamp_gated_grevm_post_execution_transition() {
         let before =
             execute_gamma_block(GAMMA_ACTIVATION_BLOCK + 10_000, GAMMA_ACTIVATION_TIME - 1, false);
         assert!(
@@ -915,7 +924,7 @@ mod tests {
     }
 
     fn execute_gamma_legacy_handoff(force_sequential: bool) -> (BundleState, BundleState) {
-        let chain_spec = gamma_chainspec();
+        let chain_spec = gamma_chainspec(LONGEVITY_TESTNET_CHAIN_ID);
         let chain_id = chain_spec.chain().id();
         let evm_config = EthEvmConfig::new(chain_spec.clone());
         let mut executor = if force_sequential {
