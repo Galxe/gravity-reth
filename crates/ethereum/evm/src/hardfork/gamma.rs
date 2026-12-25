@@ -1,19 +1,16 @@
-//! `Gamma` hardfork state transition.
+//! Gamma replaces the code of two existing Oracle accounts without writing storage.
 //!
-//! At the end of the first block whose timestamp is at least the configured
-//! `gammaTime`, this hook replaces the runtime bytecode of `NativeOracle` and
-//! `OracleTaskConfig`. Transactions in that block execute against the old
-//! runtimes; the new runtimes are visible starting in the next block. Each
-//! account's balance, nonce, account id, and complete storage trie are preserved.
+//! On the first timestamp crossing, the live pipe and committed replay install the
+//! callback-safe `NativeOracle` before protocol transactions. Both original runtimes
+//! must still be present.
 //!
-//! Gravity's canonical, history, and sequential execution modes all use
-//! `GrevmExecutor`; the migration is therefore invoked from Grevm's shared
-//! post-execution hook, matching the historical Gravity hardfork semantics.
+//! Longevity already ran Gamma at block end with the original Gamma runtime.
+//! Preserve that history until `TestnetPostGamma` installs the Bridge.
 
 use super::common::HardforkState;
 use alloc::{format, vec::Vec};
 use alloy_primitives::{address, b256, Address, Bytes, B256};
-use reth_chainspec::{EthChainSpec, GravityHardfork};
+use reth_chainspec::{EthChainSpec, ForkCondition, GravityHardfork, LONGEVITY_TESTNET_CHAIN_ID};
 use reth_evm::execute::BlockExecutionError;
 use revm::{
     bytecode::Bytecode,
@@ -38,6 +35,11 @@ pub(crate) const NATIVE_ORACLE_POST_FORK_CODE_HASH: B256 =
 pub(crate) const ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH: B256 =
     b256!("a21bf93e6123b0104b9ea851b8154fb342a5b576c22c71f15f851e266faa9f7f");
 
+// Contracts #119, embedded from the same 174123ad build as TestnetPostGamma.
+pub(crate) const NATIVE_ORACLE_CALLBACK_CODE_HASH: B256 =
+    b256!("13c995f14f5add575e656480be4c734a76bf1b4500097e8258f214c65e174a74");
+pub(super) const NATIVE_ORACLE_CALLBACK_RUNTIME: &[u8] =
+    include_bytes!("bytecodes/oracle_task_install/NativeOracle.bin");
 const NATIVE_ORACLE_RUNTIME: &[u8] = include_bytes!("bytecodes/gamma/NativeOracle.bin");
 const ORACLE_TASK_CONFIG_RUNTIME: &[u8] = include_bytes!("bytecodes/gamma/OracleTaskConfig.bin");
 
@@ -67,10 +69,42 @@ const UPGRADES: [CodeUpgrade; 2] = [
     },
 ];
 
-/// Stop Gamma's block-end check when `TestnetPostGamma` replaces `NativeOracle` at block start.
-pub(crate) fn should_apply(spec: &impl EthChainSpec, timestamp: u64) -> bool {
+const BLOCK_START_UPGRADES: [CodeUpgrade; 2] = [
+    CodeUpgrade {
+        post_fork_hash: NATIVE_ORACLE_CALLBACK_CODE_HASH,
+        runtime: NATIVE_ORACLE_CALLBACK_RUNTIME,
+        ..UPGRADES[0]
+    },
+    UPGRADES[1],
+];
+
+fn uses_legacy_gamma(spec: &impl EthChainSpec) -> bool {
+    spec.chain_id() == LONGEVITY_TESTNET_CHAIN_ID
+}
+
+/// Replay must look up the parent for the same fork that the live pipe checks.
+pub(crate) fn block_start_fork(spec: &impl EthChainSpec) -> ForkCondition {
+    if uses_legacy_gamma(spec) {
+        ForkCondition::Never
+    } else {
+        spec.gravity_hardforks().fork(GravityHardfork::Gamma)
+    }
+}
+
+/// Migrate existing accounts without initializing tasks or callbacks.
+pub(crate) fn apply_at_block_start(
+    executor: &mut (impl HardforkState + ?Sized),
+    block_number: u64,
+    block_timestamp: u64,
+) -> Result<(), BlockExecutionError> {
+    apply_upgrades(executor, block_number, block_timestamp, BLOCK_START_UPGRADES, false)
+}
+
+/// The historical block-end check ends when `TestnetPostGamma` replaces `NativeOracle`.
+pub(crate) fn should_apply_at_block_end(spec: &impl EthChainSpec, timestamp: u64) -> bool {
     let forks = spec.gravity_hardforks();
-    forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
+    uses_legacy_gamma(spec) &&
+        forks.is_fork_active_at_timestamp(GravityHardfork::Gamma, timestamp) &&
         !forks.is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
 }
 
@@ -88,11 +122,21 @@ pub(crate) fn apply_state_changes<Executor>(
 where
     Executor: HardforkState + ?Sized,
 {
-    let mut previous_accounts = Vec::with_capacity(UPGRADES.len());
+    apply_upgrades(executor, block_number, block_timestamp, UPGRADES, true)
+}
+
+fn apply_upgrades(
+    executor: &mut (impl HardforkState + ?Sized),
+    block_number: u64,
+    block_timestamp: u64,
+    upgrades: [CodeUpgrade; 2],
+    allow_already_upgraded: bool,
+) -> Result<(), BlockExecutionError> {
+    let mut previous_accounts = Vec::with_capacity(upgrades.len());
     let mut pre_fork_count = 0;
     let mut post_fork_count = 0;
 
-    for upgrade in UPGRADES {
+    for upgrade in upgrades {
         let info = executor.basic(upgrade.address)?.ok_or_else(|| {
             BlockExecutionError::msg(format!(
                 "Gamma: {} account is missing at {}",
@@ -102,6 +146,11 @@ where
 
         if info.code_hash == upgrade.pre_fork_hash {
             pre_fork_count += 1;
+        } else if !allow_already_upgraded {
+            return Err(BlockExecutionError::msg(format!(
+                "Gamma: {} has codehash {}, expected {}",
+                upgrade.name, info.code_hash, upgrade.pre_fork_hash
+            )))
         } else if info.code_hash == upgrade.post_fork_hash {
             post_fork_count += 1;
         } else {
@@ -113,17 +162,17 @@ where
         previous_accounts.push(info);
     }
 
-    if post_fork_count == UPGRADES.len() {
+    if post_fork_count == upgrades.len() {
         return Ok(())
     }
-    if pre_fork_count != UPGRADES.len() {
+    if pre_fork_count != upgrades.len() {
         return Err(BlockExecutionError::msg(
             "Gamma: partial oracle system-contract upgrade detected",
         ))
     }
 
     let mut state_diff = EvmState::default();
-    for (upgrade, previous) in UPGRADES.into_iter().zip(previous_accounts) {
+    for (upgrade, previous) in upgrades.into_iter().zip(previous_accounts) {
         let new_info = AccountInfo {
             code_hash: upgrade.post_fork_hash,
             code: Some(Bytecode::new_raw(Bytes::from_static(upgrade.runtime))),
@@ -140,8 +189,8 @@ where
         target: "reth::evm::hardfork",
         block_number,
         block_timestamp,
-        contracts_commit = GAMMA_CONTRACTS_COMMIT,
-        native_oracle_code_hash = ?NATIVE_ORACLE_POST_FORK_CODE_HASH,
+        task_config_commit = GAMMA_CONTRACTS_COMMIT,
+        native_oracle_code_hash = ?upgrades[0].post_fork_hash,
         oracle_task_config_code_hash = ?ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH,
         "applied Gamma oracle system-contract migration"
     );
@@ -211,8 +260,34 @@ mod tests {
 
     #[test]
     fn embedded_runtime_hashes_match_contract_manifest() {
+        assert_eq!(keccak256(NATIVE_ORACLE_CALLBACK_RUNTIME), NATIVE_ORACLE_CALLBACK_CODE_HASH);
         assert_eq!(keccak256(NATIVE_ORACLE_RUNTIME), NATIVE_ORACLE_POST_FORK_CODE_HASH);
         assert_eq!(keccak256(ORACLE_TASK_CONFIG_RUNTIME), ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH);
+    }
+
+    #[test]
+    fn block_start_gamma_requires_both_original_runtimes_before_writing_either() {
+        let spec = test_chainspec();
+        for (native, tasks) in [
+            (B256::ZERO, ORACLE_TASK_CONFIG_PRE_FORK_CODE_HASH),
+            (NATIVE_ORACLE_PRE_FORK_CODE_HASH, B256::ZERO),
+            (NATIVE_ORACLE_CALLBACK_CODE_HASH, ORACLE_TASK_CONFIG_PRE_FORK_CODE_HASH),
+            (NATIVE_ORACLE_PRE_FORK_CODE_HASH, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
+            (NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
+            (NATIVE_ORACLE_CALLBACK_CODE_HASH, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
+        ] {
+            let mut executor = grevm_executor(spec.clone(), seed_db(native, tasks));
+            assert!(apply_at_block_start(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
+            assert!(executor.take_bundle().state.is_empty());
+        }
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            NATIVE_ORACLE_ADDRESS,
+            account(NATIVE_ORACLE_PRE_FORK_CODE_HASH, 11, 7),
+        );
+        let mut executor = grevm_executor(spec, db);
+        assert!(apply_at_block_start(&mut executor, ACTIVATION_BLOCK, ACTIVATION_TIME).is_err());
+        assert!(executor.take_bundle().state.is_empty());
     }
 
     #[test]

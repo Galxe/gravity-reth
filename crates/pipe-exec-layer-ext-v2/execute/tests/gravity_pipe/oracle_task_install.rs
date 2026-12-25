@@ -1,14 +1,21 @@
-//! `TestnetPostGamma` before metadata and the first user transaction in the canonical pipe.
+//! Oracle code observed by metadata across Gamma and `TestnetPostGamma` in the canonical pipe.
 
 use crate::{node, BlockInput, Builder, Chain, Node, RpcClient, BLOCK_TIMEOUT};
 use alloy_consensus::TxEip1559;
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, TxKind, B256, U256};
-use alloy_sol_types::{sol, SolCall, SolValue};
+use alloy_sol_types::{sol, SolCall, SolError, SolEvent, SolValue};
 use gravity_storage::block_view_storage::BlockViewStorage;
-use reth_chainspec::gravity_system_contracts::{onBlockStartCall, BLOCK_ADDR};
+use reth_chainspec::{
+    gravity_system_contracts::{onBlockStartCall, BLOCK_ADDR},
+    LONGEVITY_TESTNET_CHAIN_ID,
+};
 use reth_node_builder::EngineNodeLauncher;
 use reth_node_ethereum::{node::EthereumAddOns, EthereumNode};
-use reth_pipe_exec_layer_ext_v2::{new_pipe_exec_layer_api, ExecutionArgs};
+use reth_pipe_exec_layer_ext_v2::{
+    new_pipe_exec_layer_api,
+    onchain_config::{jwk_oracle::recordBatchCall, types::OracleDelivered},
+    ExecutionArgs,
+};
 use reth_provider::{providers::BlockchainProvider, BlockHashReader, HeaderProvider};
 use revm::bytecode::opcode as op;
 use serde_json::json;
@@ -17,7 +24,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const CHAIN_ID: u64 = 7_771_625;
 const TASK_CONFIG: Address = address!("00000000000000000000000000000001625f1009");
 const NATIVE_ORACLE: Address = address!("00000000000000000000000000000001625f4000");
 const RECEIVER: Address = address!("595475934ed7d9faa7fca28341c2ce583904a44e");
@@ -32,14 +38,17 @@ const OBSERVED_RECEIVER: U256 = U256::MAX;
 
 fn probe_block_start(genesis: &mut serde_json::Value) {
     let implementation = Address::repeat_byte(0xbc);
-    // Only onBlockStart records the Receiver code hash. PUSH0 NOT selects the isolated slot.
+    // Only onBlockStart records the code hashes. NOT selects isolated slots at the top of storage.
     let mut code = vec![op::PUSH0, op::CALLDATALOAD, op::PUSH1, 224, op::SHR, op::PUSH4];
     code.extend(onBlockStartCall::SELECTOR);
     code.extend([op::EQ, op::ISZERO, op::PUSH1]);
     let skip = code.len();
-    code.extend([0, op::JUMPI, op::PUSH20]);
-    code.extend_from_slice(RECEIVER.as_slice());
-    code.extend([op::EXTCODEHASH, op::PUSH0, op::NOT, op::SSTORE]);
+    code.extend([0, op::JUMPI]);
+    for (slot, address) in [(0, RECEIVER), (1, NATIVE_ORACLE), (2, TASK_CONFIG)] {
+        code.push(op::PUSH20);
+        code.extend_from_slice(address.as_slice());
+        code.extend([op::EXTCODEHASH, op::PUSH1, slot, op::NOT, op::SSTORE]);
+    }
     code[skip] = u8::try_from(code.len()).unwrap();
     code.push(op::JUMPDEST);
 
@@ -76,7 +85,14 @@ fn receiver_runtime() -> Bytes {
 }
 
 sol! {
+    error InvalidSender(address sender, address expected);
+    event CallbackFailed(uint32 indexed sourceType, uint256 indexed sourceId, uint128 nonce, address callback, bytes reason);
+    event NativeMinted(address indexed recipient, uint256 amount, uint128 indexed nonce);
+    function getSourceProgress(uint32 sourceType, uint256 sourceId) external view returns (uint128 latestNonce, uint128 latestPosition);
     struct OracleTask { bytes config; uint64 updatedAt; }
+    struct DataRecord { uint64 recordedAt; uint256 blockNumber; bytes data; }
+    function getRecord(uint32 sourceType, uint256 sourceId, uint128 nonce) external view returns (DataRecord);
+    function getLatestNonce(uint32 sourceType, uint256 sourceId) external view returns (uint128);
     function getSourceTypes() external view returns (uint32[]);
     function getSourceIds(uint32 sourceType) external view returns (uint256[]);
     function getTaskCount(uint32 sourceType, uint256 sourceId) external view returns (uint256);
@@ -89,6 +105,108 @@ sol! {
 
 fn read<C: SolCall>(chain: &Chain<'_>, address: Address, call: C, number: u64) -> C::Return {
     C::abi_decode_returns(&chain.call(address, call.abi_encode().into(), number)).unwrap()
+}
+
+fn oracle_genesis(chain_id: u64) -> serde_json::Value {
+    let mut genesis: serde_json::Value =
+        serde_json::from_str(include_str!("mainnet_genesis.json")).unwrap();
+    genesis["config"]["chainId"] = json!(chain_id);
+    for fork in ["pragueTime", "alphaTime", "betaTime"] {
+        genesis["config"][fork] = json!(0);
+    }
+    probe_block_start(&mut genesis);
+    genesis
+}
+
+#[test]
+fn gamma_mainnet() {
+    run_gamma_case(127_001, 2);
+}
+
+#[test]
+fn gamma_devnet() {
+    run_gamma_case(1337, 2);
+}
+
+#[test]
+fn gamma_mainnet_skips_activation_second() {
+    run_gamma_case(127_001, 3);
+}
+
+#[test]
+fn gamma_devnet_skips_activation_second() {
+    run_gamma_case(1337, 3);
+}
+
+fn run_gamma_case(chain_id: u64, offset: u64) {
+    let mut genesis = oracle_genesis(chain_id);
+    let start =
+        u64::from_str_radix(genesis["timestamp"].as_str().unwrap().trim_start_matches("0x"), 16)
+            .unwrap();
+    genesis["config"]["gammaTime"] = json!(start + 2);
+    node::run_node(
+        &genesis.to_string(),
+        &format!("data/gamma_{chain_id}_{offset}"),
+        move |builder| run_boundary(builder, start, start + offset, None),
+    );
+}
+
+fn assert_metadata(chain: &Chain<'_>, number: u64, expected: [B256; 2]) {
+    for (slot, hash) in [1, 2].into_iter().zip(expected) {
+        assert_eq!(chain.storage(BLOCK_ADDR, !U256::from(slot), number), hash);
+    }
+}
+
+const INVALID_SENDER: Address = Address::repeat_byte(0xea);
+
+/// One receipt must account for every delivery, failure and mint in the activation block.
+fn assert_mixed_batch(chain: &Chain<'_>, h: u64, recipient: Address) {
+    let receipts = chain.receipts(h);
+    let mut batches = receipts.iter().filter(|r| r.to == Some(NATIVE_ORACLE));
+    let receipt = batches.next().unwrap();
+    assert!(receipt.status());
+    assert!(batches.next().is_none());
+    let tx: serde_json::Value =
+        chain.request("eth_getTransactionByHash", json!([receipt.transaction_hash])).unwrap();
+    let input: Bytes = serde_json::from_value(tx["input"].clone()).unwrap();
+    let batch = recordBatchCall::abi_decode(&input).unwrap();
+    assert_eq!((batch.sourceType, batch.sourceId), (0, U256::from(1)));
+    assert_eq!(batch.nonces, [2, 3, 4]);
+    assert_eq!(batch.blockNumbers, [U256::from(2); 3]);
+    assert_eq!(batch.payloads.len(), 3);
+
+    let logs = receipt.inner.logs();
+    let delivered: Vec<_> = logs
+        .iter()
+        .filter(|l| l.address() == NATIVE_ORACLE)
+        .filter_map(|l| OracleDelivered::decode_log(&l.inner).ok())
+        .map(|l| (l.sourceType, l.sourceId, l.nonce, l.sourcePosition, l.payloadHash))
+        .collect();
+    assert_eq!(
+        delivered,
+        [(2, 0), (3, 1), (4, 2)].map(|(nonce, i)| (
+            0,
+            U256::from(1),
+            nonce,
+            2,
+            keccak256(&batch.payloads[i])
+        ))
+    );
+    let failures: Vec<_> = logs
+        .iter()
+        .filter(|l| l.address() == NATIVE_ORACLE)
+        .filter_map(|l| CallbackFailed::decode_log(&l.inner).ok())
+        .map(|l| (l.sourceType, l.sourceId, l.nonce, l.callback, l.reason.clone()))
+        .collect();
+    let reason = InvalidSender { sender: INVALID_SENDER, expected: BRIDGE }.abi_encode();
+    assert_eq!(failures, [(0, U256::from(1), 3, RECEIVER, Bytes::from(reason))]);
+    let mints: Vec<_> = logs
+        .iter()
+        .filter(|l| l.address() == RECEIVER)
+        .filter_map(|l| NativeMinted::decode_log(&l.inner).ok())
+        .map(|l| (l.nonce, l.recipient, l.amount))
+        .collect();
+    assert_eq!(mints, [(2, recipient, U256::from(2)), (4, recipient, U256::from(4))]);
 }
 
 #[test]
@@ -122,7 +240,7 @@ fn oracle_task_install_canonical_pipe_first_user_transaction() {
     let tx = node::TestAccount::Alice.sign(TxEip1559 {
         gas_limit: 200_000,
         input: init.into(),
-        ..node::eip1559_tx(CHAIN_ID, 0, TxKind::Create)
+        ..node::eip1559_tx(LONGEVITY_TESTNET_CHAIN_ID, 0, TxKind::Create)
     });
     run_boundary_case(false, Some(tx));
 }
@@ -130,12 +248,7 @@ fn oracle_task_install_canonical_pipe_first_user_transaction() {
 fn run_boundary_case(skip_activation_second: bool, user: Option<node::SignedTx>) {
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let install_time = start + 3;
-    let mut genesis: serde_json::Value =
-        serde_json::from_str(include_str!("mainnet_genesis.json")).unwrap();
-    genesis["config"]["chainId"] = json!(CHAIN_ID);
-    for fork in ["pragueTime", "alphaTime", "betaTime"] {
-        genesis["config"][fork] = json!(0);
-    }
+    let mut genesis = oracle_genesis(LONGEVITY_TESTNET_CHAIN_ID);
     genesis["config"]["gammaTime"] = json!(start + 1);
     genesis["config"]["oracleTaskInstallTime"] =
         json!(if skip_activation_second { install_time - 1 } else { install_time });
@@ -144,7 +257,6 @@ fn run_boundary_case(skip_activation_second: bool, user: Option<node::SignedTx>)
         "taskConfig": "0x616263", "receiverCodeHash": keccak256(receiver_runtime()),
         "trustedBridge": BRIDGE,
     });
-    probe_block_start(&mut genesis);
     // Keep initialized protocol contracts, but require deployment of Receiver.
     genesis["alloc"].as_object_mut().unwrap().remove(&format!("{RECEIVER:#x}"));
     genesis["alloc"][format!("{TASK_CONFIG:#x}")]["storage"] = json!({});
@@ -172,7 +284,7 @@ fn run_boundary_case(skip_activation_second: bool, user: Option<node::SignedTx>)
 async fn run_boundary(
     builder: Builder,
     start: u64,
-    install_time: u64,
+    activation_time: u64,
     user: Option<node::SignedTx>,
 ) -> eyre::Result<()> {
     let handle = builder
@@ -204,6 +316,93 @@ async fn run_boundary(
     );
     args_tx.send(ExecutionArgs { block_number_to_block_id: BTreeMap::new() }).unwrap();
     let mut node = Node::new(pipe, &eth_api, genesis_header.timestamp).await;
+    let chain = Chain::new(&rpc, spec.chain.id());
+    let original = tokio::task::block_in_place(|| {
+        [NATIVE_ORACLE, TASK_CONFIG].map(|addr| keccak256(chain.code(addr, 0)))
+    });
+    let task_hash = keccak256(include_bytes!(
+        "../../../../ethereum/evm/src/hardfork/bytecodes/gamma/OracleTaskConfig.bin"
+    ));
+    let upgraded = [keccak256(CALLBACK_RUNTIME), task_hash];
+    if spec.chain.id() != LONGEVITY_TESTNET_CHAIN_ID {
+        // Continue a legacy deposit from the same source at H and H+1.
+        let mut bridge = node::BridgeDeposits::default();
+        let recipient = Address::repeat_byte(0xd1);
+        let rejected = Address::repeat_byte(0xd2);
+        let mut legacy = None;
+        // Each target block delivers one consecutive source block. H consumes nonces 2–4.
+        for (nonce, timestamp, balance) in
+            [(1, start + 1, 1), (4, activation_time, 7), (5, activation_time + 1, 12)]
+        {
+            let observation = if nonce == 4 {
+                bridge.batch(&[
+                    (BRIDGE, recipient, U256::from(2)),
+                    (INVALID_SENDER, rejected, U256::from(3)),
+                    (BRIDGE, recipient, U256::from(4)),
+                ])
+            } else {
+                bridge.deposit(recipient, U256::from(nonce))
+            };
+            let block = tokio::time::timeout(
+                BLOCK_TIMEOUT,
+                node.produce_block(BlockInput {
+                    timestamp_us: timestamp * 1_000_000,
+                    extra_data: vec![observation],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("Gamma block persistence");
+            tokio::task::block_in_place(|| {
+                let h = block.number;
+                assert_eq!(block.timestamp, timestamp);
+                assert_metadata(&chain, h, if nonce == 1 { original } else { upgraded });
+                assert_eq!(chain.balance(recipient, h), U256::from(balance));
+                assert_eq!(chain.balance(rejected, h), U256::ZERO);
+                if nonce == 4 {
+                    assert_mixed_batch(&chain, h, recipient);
+                }
+                if nonce > 1 {
+                    let progress = read(
+                        &chain,
+                        NATIVE_ORACLE,
+                        getSourceProgressCall { sourceType: 0, sourceId: U256::from(1) },
+                        h,
+                    );
+                    assert_eq!(
+                        (progress.latestNonce, progress.latestPosition),
+                        (nonce, u128::from(h))
+                    );
+                }
+                assert_eq!(
+                    read(
+                        &chain,
+                        NATIVE_ORACLE,
+                        getLatestNonceCall { sourceType: 0, sourceId: U256::from(1) },
+                        h
+                    ),
+                    nonce
+                );
+                let record = read(
+                    &chain,
+                    NATIVE_ORACLE,
+                    getRecordCall { sourceType: 0, sourceId: U256::from(1), nonce: 1 },
+                    h,
+                );
+                assert!(!record.data.is_empty());
+                let encoded = record.abi_encode();
+                assert_eq!(legacy.get_or_insert_with(|| encoded.clone()), &encoded);
+                let roots: Vec<B256> =
+                    chain.request("debug_intermediateRoots", json!([block.hash])).unwrap();
+                assert_eq!(roots.len(), chain.receipts(h).len());
+                let committed = chain.block(h).header.state_root;
+                assert_eq!(roots.last(), Some(&committed), "replay at height {h}");
+            });
+        }
+        return Ok(())
+    }
+
+    let install_time = activation_time;
     let first = tokio::time::timeout(
         BLOCK_TIMEOUT,
         node.produce_block(BlockInput {
@@ -216,13 +415,14 @@ async fn run_boundary(
     assert!(!first.epoch_changed);
     assert!(node.dkg_in_progress(), "first block must open the actual DKG session");
     tokio::task::block_in_place(|| {
-        let chain = Chain::new(&rpc, spec.chain.id());
+        assert_metadata(&chain, first.number, original);
         assert!(chain.code(RECEIVER, first.number).is_empty());
         assert_eq!(chain.storage(BLOCK_ADDR, OBSERVED_RECEIVER, first.number), B256::ZERO);
         let gamma_hash = keccak256(include_bytes!(
             "../../../../ethereum/evm/src/hardfork/bytecodes/gamma/NativeOracle.bin"
         ));
         assert_eq!(keccak256(chain.code(NATIVE_ORACLE, first.number)), gamma_hash);
+        assert_eq!(keccak256(chain.code(TASK_CONFIG, first.number)), task_hash);
         assert!(read(&chain, TASK_CONFIG, getSourceTypesCall {}, first.number).is_empty());
         assert_eq!(
             read(&chain, NATIVE_ORACLE, getDefaultCallbackCall { sourceType: 0 }, first.number),
@@ -246,7 +446,7 @@ async fn run_boundary(
     assert_eq!(activation.timestamp, install_time);
     assert_eq!(activation.epoch, first.epoch + u64::from(user_hash.is_none()));
     tokio::task::block_in_place(|| {
-        let chain = Chain::new(&rpc, spec.chain.id());
+        assert_metadata(&chain, activation.number, upgraded);
         if let Some(hash) = user_hash {
             let receipt = chain.receipt(hash).expect("first user transaction was dropped");
             assert!(receipt.status());
@@ -324,7 +524,7 @@ async fn run_boundary(
     .expect("post-installation normal block persistence");
     assert!(!following.epoch_changed);
     tokio::task::block_in_place(|| {
-        let chain = Chain::new(&rpc, spec.chain.id());
+        assert_metadata(&chain, following.number, upgraded);
         assert_eq!(chain.code(RECEIVER, following.number), receiver_runtime());
         assert_eq!(chain.code(NATIVE_ORACLE, following.number).as_ref(), CALLBACK_RUNTIME);
         assert_eq!(
