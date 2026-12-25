@@ -13,11 +13,7 @@
 //! `onBlockStart` ran, and every user transaction re-run as a call at its own position must
 //! reproduce its receipt, on top of a replay of every transaction before it.
 
-use super::{
-    call_tracer_options,
-    committed::{Committed, Field},
-    result_or_record,
-};
+use super::{call_tracer_options, committed::Committed, result_or_record};
 use crate::{report::BlockReport, rpc::RpcClient};
 use alloy_consensus::{transaction::SignerRecoverable, TrieAccount};
 use alloy_eips::BlockId;
@@ -85,26 +81,15 @@ fn check_accounts_at(
         let field = format!("{address} exists");
         report.check_eq(endpoint, tx_index, field, post.exists, account.is_some());
         let Some(account) = account else { continue };
-        // What the chain writes after the last transaction is not part of the state at it.
-        let at_last_transaction =
-            |field| !committed.writes_after_transactions.contains(&(*address, field));
-        if at_last_transaction(Field::Balance) {
-            let field = format!("{address} balance");
-            report.check_eq(endpoint, tx_index, field, post.balance, account.balance);
-        }
-        if at_last_transaction(Field::Nonce) {
-            let field = format!("{address} nonce");
-            report.check_eq(endpoint, tx_index, field, post.nonce, account.nonce);
-        }
-        if at_last_transaction(Field::Code) {
-            let field = format!("{address} code hash");
-            report.check_eq(endpoint, tx_index, field, post.code_hash, account.code_hash);
-        }
-        if at_last_transaction(Field::Storage) {
-            let expected = committed.state.post_storage_root(*address);
-            let field = format!("{address} storage root");
-            report.check_eq(endpoint, tx_index, field, expected, account.storage_root);
-        }
+        let field = format!("{address} balance");
+        report.check_eq(endpoint, tx_index, field, post.balance, account.balance);
+        let field = format!("{address} nonce");
+        report.check_eq(endpoint, tx_index, field, post.nonce, account.nonce);
+        let field = format!("{address} code hash");
+        report.check_eq(endpoint, tx_index, field, post.code_hash, account.code_hash);
+        let expected = committed.state.post_storage_root(*address);
+        let field = format!("{address} storage root");
+        report.check_eq(endpoint, tx_index, field, expected, account.storage_root);
     }
 }
 
@@ -127,21 +112,12 @@ fn check_account_infos_at(
             continue;
         };
         let post = committed.state.post_account(address);
-        // What the chain writes after the last transaction is not part of the state at it.
-        let at_last_transaction =
-            |field| !committed.writes_after_transactions.contains(&(*address, field));
-        if at_last_transaction(Field::Balance) {
-            let field = format!("{address} balance");
-            report.check_eq(endpoint, tx_index, field, post.balance, info.balance);
-        }
-        if at_last_transaction(Field::Nonce) {
-            let field = format!("{address} nonce");
-            report.check_eq(endpoint, tx_index, field, post.nonce, info.nonce);
-        }
-        if at_last_transaction(Field::Code) {
-            let field = format!("{address} code");
-            report.check_eq(endpoint, tx_index, field, &post.code, &info.code);
-        }
+        let field = format!("{address} balance");
+        report.check_eq(endpoint, tx_index, field, post.balance, info.balance);
+        let field = format!("{address} nonce");
+        report.check_eq(endpoint, tx_index, field, post.nonce, info.nonce);
+        let field = format!("{address} code");
+        report.check_eq(endpoint, tx_index, field, &post.code, &info.code);
     }
 }
 

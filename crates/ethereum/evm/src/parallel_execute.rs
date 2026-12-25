@@ -106,14 +106,19 @@ where
         }
     }
 
-    /// Apply `TestnetPostGamma` in the live pipe before any protocol transaction.
-    pub fn apply_testnet_post_gamma(
+    /// Apply the chain-specific Oracle transition before any protocol transaction.
+    pub fn apply_oracle_hardfork(
         &mut self,
         env: &EvmEnv,
         parent_timestamp: u64,
         block_number: u64,
     ) -> Result<(), BlockExecutionError> {
         let timestamp = env.block_env.timestamp.saturating_to();
+        if gamma::block_start_fork(self.chain_spec.as_ref())
+            .transitions_at_timestamp(timestamp, parent_timestamp)
+        {
+            return gamma::apply_at_block_start(self, block_number, timestamp)
+        }
         if let Some(config) = testnet_post_gamma::activation_config(
             self.chain_spec.as_ref(),
             timestamp,
@@ -297,7 +302,7 @@ where
             .increment_balances(balance_increments)
             .map_err(|_| BlockValidationError::IncrementBalanceFailed)?;
 
-        if gamma::should_apply(self.chain_spec.as_ref(), block.timestamp()) {
+        if gamma::should_apply_at_block_end(self.chain_spec.as_ref(), block.timestamp()) {
             gamma::apply_state_changes(self, block.number(), block.timestamp())?;
         }
 
@@ -540,7 +545,8 @@ mod tests {
     use alloy_sol_types::{sol, SolCall};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use reth_chainspec::{
-        ChainHardforks, ChainSpec, ChainSpecBuilder, ForkCondition, GravityHardfork, MAINNET,
+        Chain, ChainHardforks, ChainSpec, ChainSpecBuilder, ForkCondition, GravityHardfork,
+        LONGEVITY_TESTNET_CHAIN_ID, MAINNET,
     };
     use reth_ethereum_primitives::Block;
     use reth_evm::{execute::BasicBlockExecutor, parallel_execute::WrapExecutor};
@@ -603,8 +609,9 @@ mod tests {
         ) external;
     }
 
-    fn gamma_chainspec() -> Arc<ChainSpec> {
+    fn gamma_chainspec(chain_id: u64) -> Arc<ChainSpec> {
         let mut spec = ChainSpecBuilder::from(&*MAINNET)
+            .chain(Chain::from(chain_id))
             .shanghai_activated()
             .cancun_activated()
             .prague_activated()
@@ -788,7 +795,7 @@ mod tests {
     }
 
     fn execute_gamma_block(number: u64, timestamp: u64, force_sequential: bool) -> BundleState {
-        let chain_spec = gamma_chainspec();
+        let chain_spec = gamma_chainspec(LONGEVITY_TESTNET_CHAIN_ID);
         let evm_config = EthEvmConfig::new(chain_spec.clone());
         let db = gamma_seeded_db();
         let mut executor = if force_sequential {
@@ -803,7 +810,70 @@ mod tests {
     }
 
     #[test]
-    fn gamma_is_a_timestamp_gated_grevm_post_execution_transition() {
+    fn gamma_migrates_before_the_first_delivery_on_the_crossing_only() {
+        for chain_id in [127_001, 1337] {
+            assert_gamma_delivery(chain_id);
+        }
+    }
+
+    fn assert_gamma_delivery(chain_id: u64) {
+        let spec = gamma_chainspec(chain_id);
+        let config = EthEvmConfig::new(spec.clone());
+        let t = GAMMA_ACTIVATION_TIME;
+        for timestamp in [t, t + 3] {
+            let mut db = gamma_legacy_handoff_db();
+            db.insert_account_storage(NATIVE_ORACLE_ADDRESS, legacy_nonce_slot(), U256::from(1))
+                .unwrap();
+            db.insert_account_storage(
+                NATIVE_ORACLE_ADDRESS,
+                legacy_record_block_number_slot(1),
+                U256::from(LEGACY_SOURCE_POSITION),
+            )
+            .unwrap();
+            let mut executor = GrevmExecutor::new(spec.clone(), &config, db);
+            let before = prague_block(72, t - 1, B256::ZERO);
+            executor
+                .apply_oracle_hardfork(&config.evm_env(before.header()).unwrap(), t - 2, 72)
+                .unwrap();
+            assert!(executor.take_bundle().state.is_empty());
+
+            let block = prague_block(73, timestamp, B256::ZERO);
+            let env = config.evm_env(block.header()).unwrap();
+            executor.apply_oracle_hardfork(&env, t - 1, 73).unwrap();
+            let result = executor
+                .transact_system_txn(
+                    env,
+                    Vec::new(),
+                    oracle_record_batch_tx_env(0, 2, POST_FORK_SOURCE_POSITION, chain_id),
+                )
+                .unwrap();
+            assert!(result.is_success());
+            executor.execute_one(&block).unwrap();
+            let bundle = executor.take_bundle();
+            let native = &bundle.state[&NATIVE_ORACLE_ADDRESS];
+            assert_eq!(
+                native.info.as_ref().unwrap().code_hash,
+                gamma::NATIVE_ORACLE_CALLBACK_CODE_HASH
+            );
+            assert_eq!(
+                bundle.state[&ORACLE_TASK_CONFIG_ADDRESS].info.as_ref().unwrap().code_hash,
+                ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH
+            );
+            assert_eq!(
+                native.storage[&source_progress_slot()].present_value,
+                (U256::from(POST_FORK_SOURCE_POSITION) << 128) | U256::from(2)
+            );
+
+            let next = prague_block(74, timestamp + 1, B256::ZERO);
+            executor
+                .apply_oracle_hardfork(&config.evm_env(next.header()).unwrap(), timestamp, 74)
+                .unwrap();
+            assert!(executor.take_bundle().state.is_empty());
+        }
+    }
+
+    #[test]
+    fn longevity_gamma_is_a_timestamp_gated_grevm_post_execution_transition() {
         let before =
             execute_gamma_block(GAMMA_ACTIVATION_BLOCK + 10_000, GAMMA_ACTIVATION_TIME - 1, false);
         assert!(
@@ -854,7 +924,7 @@ mod tests {
     }
 
     fn execute_gamma_legacy_handoff(force_sequential: bool) -> (BundleState, BundleState) {
-        let chain_spec = gamma_chainspec();
+        let chain_spec = gamma_chainspec(LONGEVITY_TESTNET_CHAIN_ID);
         let chain_id = chain_spec.chain().id();
         let evm_config = EthEvmConfig::new(chain_spec.clone());
         let mut executor = if force_sequential {

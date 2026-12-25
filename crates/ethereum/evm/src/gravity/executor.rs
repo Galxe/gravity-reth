@@ -159,18 +159,17 @@ where
         self.inner.evm.block().timestamp().saturating_to()
     }
 
-    /// Applies Prague, Alpha and `TestnetPostGamma` activation-block changes, in the pipe's order.
+    /// Applies Prague, Alpha and the Oracle activation-block changes, in the pipe's order.
     fn apply_activation_changes(&mut self) -> Result<(), BlockExecutionError> {
         let (number, timestamp) = (self.block_number(), self.block_timestamp());
         let chain_spec = self.inner.spec.as_ref();
         // Only committed block replay enters this path.
-        if !chain_spec.is_prague_active_at_timestamp(timestamp) &&
-            !chain_spec
-                .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) &&
-            !chain_spec
-                .gravity_hardforks()
-                .is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp)
+        let forks = chain_spec.gravity_hardforks();
+        let gamma_fork = gamma::block_start_fork(chain_spec);
+        if !(chain_spec.is_prague_active_at_timestamp(timestamp) ||
+            forks.is_fork_active_at_timestamp(GravityHardfork::Alpha, timestamp) ||
+            forks.is_fork_active_at_timestamp(GravityHardfork::TestnetPostGamma, timestamp) ||
+            gamma_fork.active_at_timestamp(timestamp))
         {
             return Ok(())
         }
@@ -200,6 +199,9 @@ where
             parent_timestamp,
             number,
         )?;
+        if gamma_fork.transitions_at_timestamp(timestamp, parent_timestamp) {
+            return gamma::apply_at_block_start(&mut state, number, timestamp)
+        }
         if let Some(config) =
             testnet_post_gamma::activation_config(chain_spec, timestamp, parent_timestamp)?
         {
@@ -369,8 +371,8 @@ where
 
         let is_chain_block = self.chain_block.is_some();
         let (mut evm, result) = self.inner.finish()?;
-        // The Gamma migration runs after the Ethereum post-execution changes, like grevm's.
-        if is_chain_block && gamma::should_apply(chain_spec.as_ref(), timestamp) {
+        // Only Longevity replays the original block-end Gamma migration.
+        if is_chain_block && gamma::should_apply_at_block_end(chain_spec.as_ref(), timestamp) {
             gamma::apply_state_changes(&mut DbHardforkState(evm.db_mut()), number, timestamp)?;
         }
         Ok((evm, result))
@@ -469,6 +471,113 @@ mod oracle_task_install_tests {
     }
 
     #[test]
+    fn gamma_committed_replay_preserves_existing_accounts_and_storage() {
+        for chain_id in [127_001, 1337] {
+            assert_gamma_replay(chain_id);
+        }
+    }
+
+    fn assert_gamma_replay(chain_id: u64) {
+        use crate::hardfork::{gamma::*, testnet_post_gamma::tests::pre_gamma_db};
+        use alloy_genesis::Genesis;
+
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = chain_id;
+        genesis.config.extra_fields.insert("gammaTime".into(), serde_json::json!(100));
+        // Gamma alone must pass the replay guard, including when the timestamp jumps.
+        let spec = Arc::new(ChainSpec::from(genesis));
+        assert!(!spec.is_prague_active_at_timestamp(103));
+        assert!(!spec.gravity_hardforks().is_fork_active_at_timestamp(GravityHardfork::Alpha, 103));
+        for (epoch, timestamp) in [(false, 100), (true, 103)] {
+            let factory = GravityBlockExecutorFactory::new(
+                spec.clone(),
+                Arc::new(Reader { reads: Default::default(), epoch, parent: Some(99) }),
+            );
+            let mut db = pre_gamma_db();
+            let contracts = [
+                (NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_CALLBACK_CODE_HASH),
+                (ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH),
+            ];
+            let slot = U256::from(17);
+            for (address, _) in contracts {
+                let mut info = db.basic(address).unwrap().unwrap();
+                info.balance = U256::from(42);
+                info.nonce = 7;
+                db.insert_account_info(address, info);
+                db.insert_account_storage(address, slot, U256::from(2746)).unwrap();
+            }
+            let mut block_env = env(timestamp);
+            block_env.cfg_env.chain_id = chain_id;
+            let evm = factory.evm_factory().create_evm(db, block_env);
+            let mut executor = factory.create_executor(evm, ctx(true));
+            executor.apply_pre_execution_changes().unwrap();
+            assert_eq!(executor.epoch_change, epoch);
+            for (address, hash) in contracts {
+                let db = executor.evm_mut().db_mut();
+                let info = db.basic(address).unwrap().unwrap();
+                assert_eq!(info.code_hash, hash);
+                assert_eq!((info.nonce, info.balance), (7, U256::from(42)));
+                assert_eq!(db.storage(address, slot).unwrap(), U256::from(2746));
+            }
+            let (_, result) = executor.finish().unwrap();
+            assert!(result.receipts.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamma_replay_does_not_backfill_or_run_without_a_schedule() {
+        use crate::hardfork::{gamma::*, testnet_post_gamma::tests::pre_gamma_db};
+
+        for (scheduled, parent) in [(false, None), (true, Some(100)), (true, Some(101))] {
+            let mut genesis = alloy_genesis::Genesis::default();
+            genesis.config.chain_id = 1337;
+            if scheduled {
+                genesis.config.extra_fields.insert("gammaTime".into(), serde_json::json!(100));
+            }
+            let factory = GravityBlockExecutorFactory::new(
+                Arc::new(ChainSpec::from(genesis)),
+                Arc::new(Reader { reads: Default::default(), epoch: false, parent }),
+            );
+            let mut block_env = env(102);
+            block_env.cfg_env.chain_id = 1337;
+            let evm = factory.evm_factory().create_evm(pre_gamma_db(), block_env);
+            let mut executor = factory.create_executor(evm, ctx(true));
+            executor.apply_pre_execution_changes().unwrap();
+            let (mut evm, _) = executor.finish().unwrap();
+            for (address, hash) in [
+                (NATIVE_ORACLE_ADDRESS, NATIVE_ORACLE_PRE_FORK_CODE_HASH),
+                (ORACLE_TASK_CONFIG_ADDRESS, ORACLE_TASK_CONFIG_PRE_FORK_CODE_HASH),
+            ] {
+                assert_eq!(evm.db_mut().basic(address).unwrap().unwrap().code_hash, hash);
+            }
+        }
+    }
+
+    #[test]
+    fn longevity_replays_original_gamma_only_at_block_end() {
+        use crate::hardfork::{gamma::*, testnet_post_gamma::tests::pre_gamma_db};
+
+        let factory = GravityBlockExecutorFactory::new(
+            spec(),
+            Arc::new(Reader { reads: Default::default(), epoch: false, parent: Some(9) }),
+        );
+        let evm = factory.evm_factory().create_evm(pre_gamma_db(), env(10));
+        let mut executor = factory.create_executor(evm, ctx(true));
+        executor.apply_pre_execution_changes().unwrap();
+        let addresses = [NATIVE_ORACLE_ADDRESS, ORACLE_TASK_CONFIG_ADDRESS];
+        let db = executor.evm_mut().db_mut();
+        assert_eq!(
+            addresses.map(|a| db.basic(a).unwrap().unwrap().code_hash),
+            [NATIVE_ORACLE_PRE_FORK_CODE_HASH, ORACLE_TASK_CONFIG_PRE_FORK_CODE_HASH]
+        );
+        let (mut evm, _) = executor.finish().unwrap();
+        assert_eq!(
+            addresses.map(|a| evm.db_mut().basic(a).unwrap().unwrap().code_hash),
+            [NATIVE_ORACLE_POST_FORK_CODE_HASH, ORACLE_TASK_CONFIG_POST_FORK_CODE_HASH]
+        );
+    }
+
+    #[test]
     fn oracle_task_install_rpc_committed_normal_and_epoch_start_with_testnet_post_gamma() {
         for epoch in [false, true] {
             assert_rpc_installation(epoch);
@@ -477,8 +586,8 @@ mod oracle_task_install_tests {
 
     fn assert_rpc_installation(epoch: bool) {
         let chain_spec = spec();
-        assert!(gamma::should_apply(chain_spec.as_ref(), 99));
-        assert!(!gamma::should_apply(chain_spec.as_ref(), 100));
+        assert!(gamma::should_apply_at_block_end(chain_spec.as_ref(), 99));
+        assert!(!gamma::should_apply_at_block_end(chain_spec.as_ref(), 100));
         let factory = GravityBlockExecutorFactory::new(
             chain_spec,
             Arc::new(Reader { reads: Default::default(), epoch, parent: Some(99) }),
