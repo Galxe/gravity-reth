@@ -1278,6 +1278,11 @@ impl<Storage: GravityStorage> Core<Storage> {
             block_number,
         );
 
+        // Metadata and epoch reconfiguration must see the new Oracle code.
+        executor
+            .apply_oracle_hardfork(&evm_env, parent_header.timestamp, block_number)
+            .unwrap_or_else(|error| panic!("{error}"));
+
         // Gravity Alpha hardfork: gas-exempt system transactions (L2 —
         // construction side). Computed once for protocol system txs and
         // optional TestnetOwnerFix. See system-tx gas-exempt design §3.2.

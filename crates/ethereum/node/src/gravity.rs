@@ -7,8 +7,8 @@ use crate::{
 use reth_chainspec::ChainSpec;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthPayloadAttributes};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_evm_ethereum::GravityEvmConfig;
 pub use reth_evm_ethereum::ProviderChainReader;
+use reth_evm_ethereum::{hardfork::testnet_post_gamma, GravityEvmConfig};
 use reth_node_builder::{
     components::{BasicPayloadServiceBuilder, ComponentsBuilder, ExecutorBuilder},
     node::{FullNodeTypes, NodeTypes},
@@ -52,9 +52,12 @@ where
     type EVM = GravityEvmConfig;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
+        let chain_spec = ctx.chain_spec();
+        testnet_post_gamma::validate_startup_config(chain_spec.as_ref())?;
+
         // The provider shares the in-memory canonical chain with RPC and the engine, so blocks
         // the pipe made canonical are readable before they are persisted.
         let reader = ProviderChainReader(ctx.provider().clone());
-        Ok(GravityEvmConfig::new(ctx.chain_spec(), Arc::new(reader)))
+        Ok(GravityEvmConfig::new(chain_spec, Arc::new(reader)))
     }
 }

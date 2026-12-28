@@ -453,33 +453,42 @@ pub(crate) const fn legacy_tx(chain_id: u64, nonce: u64, to: TxKind) -> TxLegacy
 pub(crate) struct BridgeDeposits {
     /// `NativeOracle` accepts only the nonce after the last recorded one.
     next_nonce: u128,
+    source_block: u64,
 }
 
 impl Default for BridgeDeposits {
     fn default() -> Self {
         // Mainnet genesis has recorded nothing for the bridge source yet.
-        Self { next_nonce: 1 }
+        Self { next_nonce: 1, source_block: 0 }
     }
 }
 
 impl BridgeDeposits {
     /// Extra data minting `amount` wei to `recipient`.
     pub(crate) fn deposit(&mut self, recipient: Address, amount: U256) -> ExtraDataType {
-        let nonce = self.next_nonce;
-        self.next_nonce += 1;
+        self.batch(&[(ETHEREUM_BRIDGE, recipient, amount)])
+    }
 
-        // GBridgeSender's message, wrapped in a portal message from the trusted bridge.
-        let message = (amount, recipient).abi_encode_params();
-        let payload = [ETHEREUM_BRIDGE.as_slice(), &nonce.to_be_bytes(), &message].concat();
-
-        // The relayer's canonical wrapper: `(nonce, source position, payload)`. The source
-        // position is the Ethereum block of the deposit; `NativeOracle` only stores it.
-        let data = (nonce, U256::from(nonce), payload.as_slice()).abi_encode();
+    /// One source block in one consensus observation, hence one `recordBatch` transaction.
+    pub(crate) fn batch(&mut self, messages: &[(Address, Address, U256)]) -> ExtraDataType {
+        self.source_block += 1;
+        let position = U256::from(self.source_block);
+        let jwks = messages
+            .iter()
+            .map(|&(sender, recipient, amount)| {
+                let nonce = self.next_nonce;
+                self.next_nonce += 1;
+                let message = (amount, recipient).abi_encode_params();
+                let payload = [sender.as_slice(), &nonce.to_be_bytes(), &message].concat();
+                let data = (nonce, position, payload.as_slice()).abi_encode();
+                JWKStruct { type_name: UNSUPPORTED_JWK_TYPE.to_string(), data }
+            })
+            .collect();
         let observation = ProviderJWKs {
             issuer: BRIDGE_ORACLE_SOURCE.to_vec(),
             // The pipe does not read the version.
             version: 1,
-            jwks: vec![JWKStruct { type_name: UNSUPPORTED_JWK_TYPE.to_string(), data }],
+            jwks,
         };
         ExtraDataType::JWK(bcs::to_bytes(&observation).unwrap())
     }
